@@ -79,7 +79,8 @@ def run(args):
             recover = [e for e in records if e["kind"] == "recover"]
             item = dict(variant=variant, cpu=cpu, pages=args.pages, decisions=len(plans),
                         paths=[e["path"] for e in plans], recovered=[e["source"] for e in recover],
-                        protection=sum(e.get("was_protected", False) for e in records if e["kind"] == "stall"),
+                        protected_requests=len({e["rid"] for e in records
+                                                if e["kind"] == "stall" and e.get("was_protected")}),
                         output_matches=[a == b for a, b in zip(actual, reference)],
                         tokens=sum(map(len, actual)))
             report.append(item)

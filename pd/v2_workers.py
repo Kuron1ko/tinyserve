@@ -224,6 +224,13 @@ class V2Decode(CacheWorker, DecodeWorker):
             max_context = ceil(self.cfg.max_model_len/self.block)
             guard = min(kv.total, max_context + self.cfg.efloor_blocks + 1)
             contested = any(j is not job and j["phase"] != "waiting" for j in self.jobs.values())
+            # Waiting cannot help an idle pool whose entire L2 is too small
+            # and whose maximum F will never satisfy the configured threshold.
+            max_free = kv.total - locked - self.cfg.efloor_blocks
+            if (missing > kv.cpu.capacity and max_free <= self.cfg.pressure_factor*x
+                    and not contested and not kv.pending):
+                self.fail(rid, "staging_too_large")
+                return True
             if (pins + guard > kv.total and contested) or not kv.claim_host(missing):
                 return self.defer(job)
             job["cpu_pages"] = missing
@@ -248,6 +255,14 @@ class V2Decode(CacheWorker, DecodeWorker):
             self.kv.abort_lookup(job["req"])
             job["hit"] = None
         return False
+
+    def release_provisional(self):
+        # An in-progress L2 hit has internal pins before req.block_ids is
+        # visible. Foreground growth/resume must never wait for those pins.
+        if self.waiting:
+            head = self.jobs[self.waiting[0]]
+            self.kv.abort_lookup(head["req"])
+            head["hit"] = None
 
     def message(self, m):
         kind, wire = m["kind"], m.get("rid")
@@ -578,6 +593,8 @@ class V2Decode(CacheWorker, DecodeWorker):
                     job["expanding"] = True
         if not needs:
             return True
+        if kv.num_free < len(needs):
+            self.release_provisional()
         if not kv.reclaim(len(needs)):
             if kv.evicting:
                 return False
@@ -592,6 +609,8 @@ class V2Decode(CacheWorker, DecodeWorker):
         return True
 
     def admit(self, now):
+        if self.retracted or self.staged:
+            self.release_provisional()
         if self.retracted:
             rid = min(self.retracted, key=lambda r: self.stalls.priority(r, now))
             if self.jobs[rid]["phase"] == "paused":
