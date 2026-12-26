@@ -474,6 +474,11 @@ def _cache(events, clients, results):
     return base, revisit
 
 
+# A host-saturated fallback drops a recomputable idle L1 leaf. Its next
+# demand is observable just like any other eviction under capacity pressure.
+HISTORY_EVICTION_REASONS = ("watermark", "capacity", "host_saturated")
+
+
 def _evictions(events, end, window_s, base):
     """Score completed evictions, excluding right-censored windows.
 
@@ -502,7 +507,7 @@ def _evictions(events, end, window_s, base):
         role, now = e["role"], e["time"]
         if e["kind"] == "cache_move" and e["direction"] == "L2->L1":
             reload_bytes[role] += e["bytes"]
-        if e["kind"] != "cache_evict" or e["reason"] not in ("watermark", "capacity"):
+        if e["kind"] != "cache_evict" or e["reason"] not in HISTORY_EVICTION_REASONS:
             continue
         key = role, e["level"]
         if now + window_s > end:
@@ -529,7 +534,7 @@ def _evictions(events, end, window_s, base):
         levels[f"L{level}"] = dict(**counts([("P", level), ("D", level)]), by_worker=by_worker,
                                    p_idle_gib_s=occupancy, d_idle_gib_s=integral["D", level]/GIB,
                                    p_saved_tokens_per_gib_s=ratio(base[f"l{level}_tokens"], occupancy))
-    return dict(window_s=window_s, layers=levels,
+    return dict(window_s=window_s, layers=levels, history_eviction_reasons=list(HISTORY_EVICTION_REASONS),
                 reload_bytes={role: reload_bytes[role] for role in ("P", "D")})
 
 

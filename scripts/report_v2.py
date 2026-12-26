@@ -13,7 +13,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.agentic_metrics import paired
-from scripts.analyze_v2 import analyze, read_rows
+from scripts.analyze_v2 import HISTORY_EVICTION_REASONS, analyze, read_rows
 from scripts.run_v2_matrix import check_run, jobs, location, read
 
 
@@ -137,7 +137,7 @@ def _load(root, job, align, window_s, skipped):
                 mechanism = read(path)
                 if mechanism["v2_3"]["window_s"] != window_s:
                     raise ValueError(f"Eviction window differs from {path}")
-            else:
+            if mechanism.get("v2_3", {}).get("history_eviction_reasons") != list(HISTORY_EVICTION_REASONS):
                 mechanism = analyze(read_rows(attempt / "events.jsonl"), rows, window_s)
                 _write_json(path, mechanism)
             if mechanism["requests"] != len(rows):

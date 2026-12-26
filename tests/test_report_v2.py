@@ -135,6 +135,12 @@ class ReportTests(unittest.TestCase):
         self.assertTrue((item / "mechanism.json").is_file())
         content = json.loads(output.with_suffix(".json").read_bytes())
         self.assertEqual(content["suites"]["test"]["comparisons"][0]["paired"]["0"]["common_successes"], 3)
+        cache = item / "mechanism.json"
+        old = json.loads(cache.read_bytes())
+        old["v2_3"].pop("history_eviction_reasons")
+        cache.write_bytes(encode(old))
+        build(self.root, v1_root=v1)
+        self.assertIn("host_saturated", json.loads(cache.read_bytes())["v2_3"]["history_eviction_reasons"])
         with self.assertRaisesRegex(ValueError, "Eviction window"):
             build(self.root, window_s=1)
 

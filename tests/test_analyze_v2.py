@@ -81,6 +81,7 @@ class TestAnalyzeV2(unittest.TestCase):
             request(0), lookup(.1, "a", ["k"], [1]),
             event(1, "cache_evict", None, "P", level=1, key="k", reason="watermark"),
             event(1, "cache_evict", None, "D", level=1, key="k", reason="capacity"),
+            event(1, "cache_evict", None, "P", level=1, key="j", reason="host_saturated"),
             event(1, "cache_evict", None, "P", level=1, key="k", reason="preemption"),
             event(1, "cache_evict", None, "P", level=2, key="j", reason="capacity"),
             event(2, "cache_idle", None, "P", level=1, pages=0, page_bytes=GIB),
@@ -92,8 +93,8 @@ class TestAnalyzeV2(unittest.TestCase):
         report = analyze(events, rows, 3)
         self.assertEqual(report["duration_s"], 5)
         l1, l2 = report["v2_3"]["layers"].values()
-        self.assertEqual(l1["observed"], 2)
-        self.assertEqual(l1["wrong_eviction_rate"], .5)
+        self.assertEqual(l1["observed"], 3)
+        self.assertEqual(l1["wrong_eviction_rate"], 2/3)
         self.assertEqual(l1["p_idle_gib_s"], 2)
         self.assertEqual(l1["p_saved_tokens_per_gib_s"], 128)
         self.assertIsNone(l2["p_saved_tokens_per_gib_s"])
