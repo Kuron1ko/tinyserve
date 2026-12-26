@@ -1,6 +1,6 @@
-# 同机双卡 PD：调度与显存设计
+# 同机双卡 PD 的调度与显存管理
 
-环境创建与依赖安装统一按 [根目录 README](../README.md) 执行；本页命令均在项目根目录运行。
+本文描述当前可运行的 V1 服务。安装与启动见 [README](../README.md)，后续分层缓存、显存预占、抢占和驱逐策略见 [V2 计划](PD_V2_PLAN.md)。
 
 `serve.py` 基于上游增加批量 attention 后端接入，内核位于 `paged_attention.py`。
 PD 实现位于 `pd/`。独立启动使用 `p_server.py` +
@@ -8,10 +8,10 @@ PD 实现位于 `pd/`。独立启动使用 `p_server.py` +
 项目结构、调用链和远端双卡部署步骤见 [PROJECT_STRUCTURE.md](../PROJECT_STRUCTURE.md)。
 该实现固定 1P1D，每个 worker 加载完整模型。控制消息走进程队列 IPC；
 整页 KV 张量走 NCCL，或显式选择 Gloo + CPU 暂存。使用 NCCL 不代表一定走
-NVLink/GPU P2P，实际路径取决于硬件、驱动与 NCCL；4090 无 NVLink。
+NVLink/GPU P2P，实际路径取决于硬件、驱动与 NCCL。
 独立启动时，两侧本地进程队列通过 Unix socket 控制通道连接，KV 张量仍走上述数据通道。
 
-### 已确认的策略
+## 当前调度与页管理
 
 * `block_size=256`，扩容一次一页，即 256 token。固定 chunk 和 batch token
   预算是两个参数，均为 256 的倍数；最终不足一页的真实 token 不补入 prompt。
@@ -61,25 +61,12 @@ NVLink/GPU P2P，实际路径取决于硬件、驱动与 NCCL；4090 无 NVLink�
   已排入导入的 payload 也保持引用到事件完成，防止内存复用。通信器/worker 故障使当前服务报错，
   需要重启服务，不自动重试。
 
-这些数值是可调实验初值，不代表最优配置：chunk=512、batch=1024、headroom=256、
-efloor=2 页、背压高/低水位=256/128 MiB、扩容优先级阈值=100 ms、扩容失败=5 s。
-本次实验固定 BF16、关闭 CUDA Graph，统一使用 Triton 批量分页 attention。
-基线必须使用相同后端、精度、页大小和上下文配置。
+服务启动参数见 [PDConfig](../pd/config.py) 和 `python p_server.py --help`。可选的 `fifo_cost`、`fifo_wait_cost` 策略需要通过 `--prefill-cost-model` 提供匹配当前模型、设备和批配置的校准文件。默认 `mixed` 策略无需校准文件。
 
-### 当前实验入口
-
-实验统一按 [README 实验书](../README.md) 执行：使用冻结的 XSum 长短混合 300 条数据，
-P、D 和双副本都使用 Triton 批量分页 attention。PD 直连 8000；双副本经
-`most_free_kv` 路由器访问 9000。启动命令、试跑与正式轮次、监测和统计口径均以实验书为准。
-
-两组分开运行，每个正式轮次重启模型服务和路由器，再执行相同预热规则。
-固定模型、精度、页大小、上下文、后端、负载文件、请求数、rate 和 seed。
-两组调度器、缓存分布和入口路径不同，结论描述完整方案，不单独归因某个策略。
-
-### 接口与实现边界
+## 接口与实现边界
 
 HTTP 接口包含 `/health`、`/metrics`、`/v1/models`、`/v1/completions` 和
-`/v1/chat/completions`。本次基础模型实验使用 `/v1/completions` 和 SSE，每个生成 token
+`/v1/chat/completions`。使用 `/v1/completions` 和 SSE 流式返回时，每个生成 token
 对应一个事件，附带 `x_token_id`。非流式请求可设置 `return_token_ids=true`。
 
 接收完成队列最多保留两个 GPU payload，异步导入队列最多两个，通信线程还可持有一个

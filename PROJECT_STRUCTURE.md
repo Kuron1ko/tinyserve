@@ -9,18 +9,20 @@
 
 ```text
 tinyserve/
-├── PROJECT_STRUCTURE.md     # 本文件：目录、职责、调用链、部署步骤
-├── README.md                # 当前实验书：环境、冻结数据、逐终端启动、轮次和指标
+├── AGENTS.md                # 开发与 GitHub 同步约定
+├── PROJECT_STRUCTURE.md     # 目录、职责与调用链
+├── README.md                # 安装、服务启动与验证
 ├── requirements.txt         # CUDA 12.4，PyTorch 2.6.0 与 Triton 3.2.0
 ├── requirements-common.txt  # 各 CUDA 版本共用的模型、服务与数据依赖
 ├── requirements-cu126-cu130.txt  # 保留 CUDA 12.6 / 13.0 原有环境
 ├── scripts/
 │   ├── setup_env.sh         # 创建隔离 .venv、安装 CUDA wheel 和依赖
 │   ├── check_env.py         # 导入、GPU、BF16 与批量分页 attention 自检
-│   ├── profile_ttft.py      # 自动启动 P/D、XSum 回放、GPU 监测、分析与打包诊断
+│   ├── profile_ttft.py      # 通过指定的工作负载诊断 P/D 延迟
+│   ├── mixed_slo.py         # 按给定长度分界和延迟上限计算达标率及达标吞吐
 │   └── bench_attention.py   # 算子开发诊断工具，不属于正式服务实验
 ├── docs/
-│   ├── PD_DESIGN.md         # PD 策略与等资源基线评测说明
+│   ├── PD_DESIGN.md         # 当前 1P1D 策略与实现边界
 │   ├── PD_V2_PLAN.md        # V2.0 至 V2.4 开发计划、版本边界和回访驱逐公式
 │   ├── PD_V2_2.md           # D 端停顿保护、Radix 子树选择与抢占成本
 │   └── README_UPSTREAM.md   # 保留上游原说明
@@ -31,12 +33,10 @@ tinyserve/
 ├── pd_server.py             # 共用 HTTP API；也保留单命令启动 P+D 的入口
 ├── baseline_server.py       # 单 GPU 混合 P+D 基线；发布 KV 资源快照
 ├── baseline_router.py       # FIFO 路由：空闲 KV 页最多优先 / 轮转
-├── bench_pd.py              # 回放冻结 JSONL 负载，采集 TTFT / ITL / 失败率
+├── bench_pd.py              # 独立请求回放与 TTFT / ITL / 失败率统计
 ├── analyze_lengths.py       # 离线统计输入、目标输出、实际输出均值及长短分布
 ├── analyze_pd_profile.py    # 按 batch 汇总 forward/轮次间隔、首次 Decode 等待与 CUDA 时间线
 ├── analyze_ttft.py          # 按请求 ID 分解 TTFT、长短分组、逐 KV 块等待与传输明细
-├── prepare_xsum.py          # 当前数据：80/20 长短混合、输入至少为参考输出 8 倍
-├── prepare_openthoughts.py  # 固定版本数据筛选：参考输出为输入 2–3 倍，长短请求分层抽样
 ├── trace_local.py           # 原有本机调用链追踪工具
 ├── pd/
 │   ├── config.py            # PDConfig：模型、GPU、通信与策略参数
@@ -62,7 +62,6 @@ tinyserve/
 │   ├── test_pd_profiling.py # 异步 Event、空闲/Profiler 样本剔除、重叠内核时间统计
 │   ├── test_ttft_analysis.py # TTFT 可加分解、交叠 KV 区间、跨 worker Profiler 干扰剔除
 │   ├── test_lengths.py      # 部分/零输出统计、旧结果兼容和离线 CLI 测试
-│   ├── test_xsum_workload.py # 长短过滤、输入/输出比例、分段 80/20、唯一性与重现性
 │   ├── test_workloads.py    # 数据完整性、上下文限制、变长输出回放测试
 │   ├── test_pd_routing.py   # 路由选择、FIFO、并发、流转发和失败行为
 │   ├── test_pd_ipc.py       # 控制消息顺序、断连、重复启动、启动超时
@@ -73,8 +72,7 @@ tinyserve/
 └── artifacts/              # 本机测试产生的 trace、评测数据、日志（不提交 git）
 ```
 
-当前实验仅回放 `artifacts/workloads/xsum_input_heavy_mixed_300.jsonl` 及其元数据。
-完整部署、各终端命令、轮次安排与结果检查统一见 [README 实验书](README.md)。
+多轮实验采用 [FreeInference Agentic Trace](docs/PD_V2_PLAN.md)。当前的 `bench_pd.py` 和 `pd/workloads.py` 处理独立请求。多轮依赖与跨轮前缀映射属于 V2 的待实现部分。
 
 ## 2. 两个入口如何配合
 
@@ -98,18 +96,21 @@ P GPU worker ── 控制消息 ── Unix socket IPC ── D supervisor：d_
 启动握手由 P 提供整份 `PDConfig` 和 rendezvous 地址。D 无需重复填写模型路径、
 chunk、headroom、efloor 等参数，避免配置漂移。两端需要运行相同代码版本。
 
-## 3. 当前部署与实验入口
+## 3. 部署入口
 
-完整操作统一使用 [README 实验书](README.md)：环境与数据校验、PD 四个终端、
-双副本五个终端、统一请求发送命令、轮次安排、监测和结果检查。
+按 [README](README.md) 创建环境，在同机两个终端启动 P、D。客户端访问 P 的 `8000` 端口。服务启动和单次请求验证无需准备正式实验数据。可选的 `baseline_server.py` 和 `baseline_router.py` 是独立的混合推理与路由工具。
 
-P、D 与两个基线实例均使用 `--attention-backend triton`。D 从 P 获取全部配置；
-日志和 metrics 显示实际后端，不会自动退回其他实现。PD 直连 8000，双副本使用
-`most_free_kv` 路由器 9000。每个正式轮次先重启对应模型服务，再预热并回放冻结数据。
+以下工具按需使用，参数由调用者指定。
+
+| 工具 | 输入 |
+| --- | --- |
+| `scripts/profile_ttft.py` | `--model`、`--workload-file`、`--requests`、`--rate`。独立请求的 JSONL 必须带同名 `.meta.json`，脚本会自行启动 P 和 D |
+| `scripts/mixed_slo.py` | `bench_pd.py` 输出的 JSONL 及同名 `.summary.json`。显式传入 `--short-max-tokens`、`--short-ttft-ms`、`--long-ttft-ms`、`--max-gap-ms`。含排空时间的达标吞吐为 `goodput_wall_rps` |
+| `scripts/check_decode_graph_logits.py`、`scripts/check_ppd_graph_rows.py` | `--model`、`--workload`、`--output`。使用含 `prompt_token_ids` 的 JSONL，前者还需 `source_id`。两者分别检查不同的分页和批形状 |
 
 ## 4. 策略参数在哪里改
 
-日常实验优先修改 P 的启动参数；默认值在 `pd/config.py`。D 继承 P 的全部参数。
+下表列出当前服务的默认值。启动时可通过 P 端参数覆盖 `pd/config.py` 的配置，D 端从 P 接收配置。V2 实验的对照条件见[开发计划](docs/PD_V2_PLAN.md)。
 
 | 参数 | 当前默认值 | 含义 |
 | --- | ---: | --- |
@@ -161,7 +162,4 @@ chunk 和 batch 预算都必须是 256 的倍数，chunk 不超过 batch 预算�
 
 当前测试包括策略、页重映射、IPC、路由、统计与数据完整性，以及批量分页 attention
 的 GPU 数值和调用方式验证。真实模型 smoke 检查独立入口、流式输出、取消回收、
-正常关闭和参考 token 一致性。实际执行命令见 [README 第 3 节](README.md#3-准备代码环境和数据)。
-
-正式实验使用已冻结的 XSum 长短混合、长输入短输出数据，PD 直连、双副本按最大空闲 KV 页路由，
-两组均显式选择 `--attention-backend triton`；按实验书逐轮重启并保存结果。
+正常关闭和参考 token 一致性。真实模型检查见 [README 第 3 节](README.md#3-验证双卡服务)。
