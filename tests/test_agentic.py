@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -13,6 +14,7 @@ import prepare_freeinference as prep
 from pd.agentic import (digest, encode, flatten, make_mapper, parse_root, read_workload,
                         split_for, token_digest)
 from pd.agentic_metrics import paired, set_outcome, summarize
+from scripts import run_v2_matrix as matrix
 
 
 class Vocabulary:
@@ -209,8 +211,44 @@ class AgenticTests(unittest.TestCase):
         self.assertEqual(stats["measured_intervals"], 2)
         self.assertAlmostEqual(stats["max_gap_ms_p99"], 100)
         self.assertEqual(stats["groups"]["long"]["ttft_ms"]["samples"], 0)
+        self.assertIsNone(stats["groups"]["long"]["goodput_rps"])
         self.assertEqual(stats["groups"]["first"]["slo_rate"], 1)
         self.assertEqual(stats["session_success_rate"], 0)
+
+    def test_matrix_calls_real_bench_and_exports_only_complete_calibration(self):
+        trace = self.folder / "server.jsonl"
+        trace.write_bytes(b'{"kind":"warmup"}\n')
+        slo_path = self.folder / "thresholds.json"
+        config = {"url": "http://127.0.0.1:8000", "model": "toy", "workload_file": str(self.workload),
+                  "suites": [{"name": "fit", "variants": ["B0"], "wait_scale": 0,
+                              "write_slo": str(slo_path)}]}
+
+        def endpoint(req):
+            if req.url.path == "/metrics":
+                return httpx.Response(200, json={"variant": "B0", "inflight_requests": 0,
+                                                 "workers": {"P": {"requests": 0}, "D": {"requests": 0}}})
+            body = json.loads(req.content)
+            if req.url.path == "/v2/reset":
+                return httpx.Response(200, json={"status": "ok", "config": body})
+            with trace.open("ab") as f:
+                f.write(encode({"kind": "request", "client_id": body["x_request_id"]}) + b"\n")
+            return response(body)
+
+        real_benchmark = bench.benchmark
+
+        async def simulated(args, tokenizer):
+            return await real_benchmark(args, tokenizer, httpx.MockTransport(endpoint))
+
+        job = next(matrix.jobs(config))
+        folder = self.folder / "attempt_001"
+        with httpx.Client(base_url=config["url"], transport=httpx.MockTransport(endpoint)) as control:
+            with patch("bench_agentic.benchmark", new=simulated), patch("scripts.run_v2_matrix.time.sleep"):
+                state = matrix.run_one(control, config, job, folder, Vocabulary(), trace, {})
+        self.assertEqual(state["status"], "ok")
+        self.assertEqual(state["requests"], 4)
+        self.assertEqual(slo_path.read_bytes(), (folder / "slo.json").read_bytes())
+        events = [json.loads(line) for line in (folder / "events.jsonl").read_bytes().splitlines()]
+        self.assertEqual([e["kind"] for e in events], ["config"] + ["request"] * 4)
 
 
 if __name__ == "__main__":

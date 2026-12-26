@@ -42,8 +42,36 @@ class PDConfig:
     prefill_cost_model: str = ""
     prefill_cost_max_extra_ms: float = 0.0
     decode_execution: str = "eager"
+    variant: str = "V1"
+    experiment_reset: int = 0
+    gpu_pages_p: int = 0
+    gpu_pages_d: int = 0
+    cpu_pages: int = 512
+    gpu_high: float = 0.95
+    gpu_low: float = 0.80
+    cpu_high: float = 0.95
+    cpu_low: float = 0.80
+    prefetch_k: int = 2
+    pressure_factor: float = 1.5
+    recovery_slots: int = 1
+    cost_reference: int = 256
+    cost_weight: float = 1.0
+    decision_budget_ms: float = 4.0
+    revisit_epsilon: float = 1.0
 
     def __post_init__(self):
+        if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
+            raise ValueError("Unknown V2 experiment variant")
+        if self.variant != "V1":
+            object.__setattr__(self, "reserve_timing", "admission")
+        if not (0 <= self.gpu_low < self.gpu_high <= 1 and 0 <= self.cpu_low < self.cpu_high <= 1):
+            raise ValueError("Require 0 <= low < high <= 1 for each cache")
+        if min(self.gpu_pages_p, self.gpu_pages_d, self.cpu_pages, self.prefetch_k) < 0:
+            raise ValueError("Invalid page limits or prefetch count")
+        if not all(math.isfinite(v) and v > 0 for v in (
+                self.recovery_slots, self.cost_reference, self.decision_budget_ms, self.revisit_epsilon,
+                self.pressure_factor)) or not math.isfinite(self.cost_weight) or self.cost_weight < 0:
+            raise ValueError("Invalid V2 policy parameters")
         if self.decode_execution not in ("eager", "graph"):
             raise ValueError("decode_execution must be eager or graph")
         if self.decode_execution == "graph" and self.attention_backend == "torch":

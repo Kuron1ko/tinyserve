@@ -1,0 +1,686 @@
+"""V2 1P1D. Single-owner controllers, FIFO tensor wire, event-fenced leases."""
+import threading
+import time
+from dataclasses import replace
+from copy import deepcopy
+from collections import deque
+from math import ceil
+
+import torch
+
+from serve import Request, SamplingParams, ScheduledRequest
+from .policy import PrefillJob
+from .transport import unpack_pages
+from .worker import PrefillWorker, DecodeWorker, drain
+from .v2_cache import RadixKV
+from .v2_global import placement, trim_ungranted
+from .v2_preemption import Active, PageState, StallTracker, choose_victims
+from .v2_storage import PageTransfers
+
+
+class CacheWorker:
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.new_cache()
+
+    def new_cache(self):
+        c = self.cfg
+        self.block = c.block_size
+        self.kv = self.engine.kv = RadixKV(
+            self.caches, role=self.role, namespace=f"{c.model}/{self.geometry}/{self.caches[0].dtype}",
+            gpu_pages=(c.gpu_pages_p if self.rank == 0 else c.gpu_pages_d) or None,
+            cpu_pages=c.cpu_pages, gpu_low=c.gpu_low, gpu_high=c.gpu_high,
+            cpu_low=c.cpu_low, cpu_high=c.cpu_high, history=c.variant != "A",
+            weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event)
+
+    def reset(self, m):
+        if self.jobs or self.waiting or (self.rank and (self.inflight or self.imports)):
+            raise RuntimeError("An experiment reset raced with active work")
+        torch.cuda.synchronize(self.device)
+        self.cfg = replace(self.cfg, **m["changes"])
+        self.new_cache()
+        if self.rank:
+            self.new_policy()
+        else:
+            self.pending.clear()
+            self.scheduler = deepcopy(self.empty_scheduler)
+            self.pressure.update(0)
+        self.last_metrics = 0
+        self.event("reset", generation=m["generation"])
+
+    def metrics(self, **fields):
+        if time.monotonic() - self.last_metrics >= .25:
+            super().metrics(**fields, cache=self.kv.stats(), variant=self.cfg.variant,
+                            physical_capacity=self.caches[0].shape[1]-1)
+
+    def elapsed(self, rid, start, operation):
+        self.event("management", rid, operation=operation, elapsed_ms=1000*(time.monotonic()-start[0]),
+                   cpu_ms=1000*(time.thread_time()-start[1]))
+
+
+class V2Prefill(CacheWorker, PrefillWorker):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.pending = {}
+        self.empty_scheduler = deepcopy(self.scheduler)
+        self.paused = False
+        self.prefetch_due = False
+
+    def cancel(self, rid, reason, publish=False):
+        if rid in self.pending:
+            self.kv.free_request(self.pending.pop(rid))
+        if publish and rid.startswith("rebuild:"):
+            self.outgoing.put(dict(kind="rebuild_failed", rid=rid, error=reason))
+            publish = False
+        super().cancel(rid, reason, publish)
+
+    def grant(self, job, message):
+        if not job["cancelled"].is_set():
+            trim_ungranted(job, message["matched"], self.block)
+            super().grant(job, message)
+
+    def enqueue_ready(self, job, ready_event):
+        req = job["req"]
+        self.kv.publish(req, req.num_computed_tokens, ready_event)
+        super().enqueue_ready(job, ready_event)
+        self.prefetch_due = True
+
+    def request(self, m):
+        if m["rid"] not in self.pending:
+            self.pending[m["rid"]] = Request(m["rid"], m["ids"], SamplingParams(**m["params"]))
+        return self.pending[m["rid"]]
+
+    def maintenance(self, paused):
+        self.kv.poll()
+        if self.prefetch_due:
+            self.prefetch_due = False
+            self.kv.prefetch([self.request(m) for m in list(self.waiting)[:self.cfg.prefetch_k]],
+                             self.cfg.prefetch_k)
+        self.paused = paused
+        # Backpressure blocks new work. Always let a recovery or already-granted
+        # request drain if ungranted pages are themselves blocking the queue.
+        return paused and not (self.waiting and self.waiting[0]["kind"] == "rebuild"
+                               or any(j["reservation"] and j["final"] is None for j in self.jobs.values()))
+
+    def admit(self):
+        while self.waiting:
+            m = self.waiting[0]
+            rid = m["rid"]
+            recovery = m["kind"] == "rebuild"
+            if time.monotonic() >= m["deadline"]:
+                self.cancel(rid, "request_timeout", publish=True)
+                continue
+            if not recovery and (self.paused or len(self.jobs) >= self.cfg.max_num_seqs):
+                break
+            req = self.request(m)
+            pages = ceil(req.prompt_len / self.block)
+            if pages > self.kv.total:
+                self.cancel(rid, "prompt_too_large", publish=True)
+                continue
+            # Do not start more partial prompts than can reach a final chunk.
+            # Leave one context for an urgent rebuild where the pool permits it.
+            emergency = ceil(self.cfg.max_model_len / self.block)
+            limit = self.kv.total
+            if not recovery and limit >= 2 * emergency:
+                limit -= emergency
+            committed = sum(ceil(j["req"].prompt_len / self.block) for j in self.jobs.values())
+            if committed + pages > limit:
+                # A tiny test pool may not have an emergency context. The D
+                # recovery barrier cannot wait for its own admissions to drain.
+                if recovery and not any(j["committed"] or j["pending_sends"] or
+                                        (j["reservation"] and not j["final_sent"])
+                                        for j in self.jobs.values()):
+                    self.cancel(rid, "insufficient_prefill_rebuild_capacity", publish=True)
+                    continue
+                break
+            start = time.monotonic(), time.thread_time()
+            if recovery:
+                cached = self.kv.relock(req, req.prompt_len - 1)
+            else:
+                hit = self.kv.acquire(req, session=m["session"])
+                if hit is None:
+                    break
+                cached = sum(hit)
+            req.num_computed_tokens = req.num_cached_tokens = cached * self.block
+            self.pending.pop(rid)
+            self.waiting.popleft()
+            job = self.jobs[rid] = dict(req=req, message=m, cancelled=threading.Event(),
+                reservation=recovery, reserve_sent=recovery, ready_chunks=deque(), unacked={},
+                pending_sends=0, next_token=m.get("matched", 0), seq=0, final=None,
+                final_sent=False, committed=False)
+            self.scheduler.add(PrefillJob(rid, req.prompt_len, req.num_computed_tokens))
+            self.state(rid, "prefilling", cached_tokens=req.num_cached_tokens)
+            if not recovery:
+                self.request_reservation(job)
+            self.elapsed(rid, start, "admission")
+
+
+class V2Decode(CacheWorker, DecodeWorker):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.waiting = deque()
+        self.staged = deque()
+        self.retracted = []
+        self.rebuilding = {}
+        self.transfers = PageTransfers(self.caches)
+        self.new_policy()
+
+    def new_policy(self):
+        self.stalls = StallTracker(self.cfg.recovery_slots if self.cfg.variant in ("C1", "C", "D") else 0)
+        self.decision_id = 0
+        self.t_step, self.t_out = 1., 1.
+        self.decision = None
+        self.forward_start = None
+        self.recovery_id = 0
+
+    def request(self, m):
+        rid = m["rid"]
+        if rid in self.jobs:
+            return
+        req = Request(rid, m["ids"], SamplingParams(**m["params"]))
+        headroom = min(self.cfg.headroom_tokens, self.cfg.max_model_len - req.prompt_len)
+        self.jobs[rid] = dict(req=req, deadline=m["deadline"], session=m["session"],
+            cached_tokens=m["cached_tokens"], committed=False, pending_imports=0, retiring=False,
+            occupancy=0, cpu_pages=0, staging=[], pending_copy=None, headroom=headroom,
+            target=ceil((req.prompt_len + headroom)/self.block), hit=None, snapshot=[],
+            wire=rid, entered=False, phase="waiting", expanding=False)
+        self.waiting.append(rid)
+        self.state(rid, "wait_reserve")
+
+    def occupancy(self, job, count, reason):
+        if job["occupancy"] != count:
+            self.event("occupancy", job["req"].request_id, delta=count-job["occupancy"], reason=reason)
+            job["occupancy"] = count
+
+    def init_wire(self, job, matched, target, layer):
+        job.update(scheduled_tokens=matched, received_tokens=matched, scheduled_chunks=0,
+                   received_chunks=0, ready_event=None, final=None, layer=layer,
+                   wire_target=target, phase="receiving", needs_import_wait=True)
+
+    def reserve(self, job):
+        req, kv = job["req"], self.kv
+        rid = req.request_id
+        if job["target"] + self.cfg.efloor_blocks >= kv.total:
+            self.fail(rid, "reservation_too_large")
+            return True
+        start = time.monotonic(), time.thread_time()
+        if job["hit"] is None:
+            hit = kv.acquire(req, session=job["session"], provisional=True)
+            if hit is None:
+                return False
+            job["hit"] = hit
+        locked, restored = job["hit"]
+        matched = (locked + restored) * self.block
+        missing = ceil((req.prompt_len - matched) / self.block)
+        x = job["target"] - locked
+        # Restored pages already consumed physical slots in acquire().
+        free = kv.available + restored - self.cfg.efloor_blocks
+        layer = placement(self.cfg.variant, free, x, self.cfg.pressure_factor)
+        if layer == "cpu" and missing:
+            # A staged suffix cannot drop its granted prefix. Keep room for
+            # one maximum context even if several such prefixes are pinned.
+            pins = locked + restored + sum(len(j["req"].block_ids) for j in self.jobs.values()
+                if j["cpu_pages"] and j["phase"] != "promoting")
+            max_context = ceil(self.cfg.max_model_len/self.block)
+            guard = min(kv.total, max_context + self.cfg.efloor_blocks + 1)
+            contested = any(j is not job and j["phase"] != "waiting" for j in self.jobs.values())
+            if (pins + guard > kv.total and contested) or not kv.claim_host(missing):
+                return self.defer(job)
+            job["cpu_pages"] = missing
+            self.event("stage_pages", rid, delta=missing)
+        elif layer is None or free <= x or not kv.ensure(req, job["target"]):
+            return self.defer(job)
+        else:
+            self.occupancy(job, x - restored, "reserve")
+        kv.confirm(req)
+        self.init_wire(job, matched, req.prompt_len, layer)
+        self.event("reserve_decision", rid, layer=layer, free_pages=free, x=x, locked_pages=locked,
+                   restored_pages=restored, matched=matched, cpu_pages=job["cpu_pages"],
+                   headroom_tokens=job["headroom"], pressure_factor=self.cfg.pressure_factor,
+                   page_bytes=self.page_bytes)
+        self.outgoing.put(dict(kind="grant", rid=rid, blocks=x, matched=matched, layer=layer))
+        self.state(rid, "reserved", blocks=x, matched=matched)
+        self.elapsed(rid, start, "reserve")
+        return True
+
+    def defer(self, job):
+        if job["req"].block_ids:
+            self.kv.abort_lookup(job["req"])
+            job["hit"] = None
+        return False
+
+    def message(self, m):
+        kind, wire = m["kind"], m.get("rid")
+        rid = self.rebuilding.get(wire, wire)
+        if kind == "reserve":
+            self.request(m)
+        elif kind == "rebuild_failed" and wire in self.rebuilding:
+            self.fail(rid, m["error"])
+        elif kind == "chunk":
+            n = m["shape"][2]
+            if (m["geometry"] != self.geometry or m["model"] != self.cfg.model
+                    or m["shape"] != [self.geometry[0], 2, n, *self.geometry[2:]]
+                    or not 0 < n <= ceil(self.cfg.max_model_len/self.block)):
+                raise ValueError("Incompatible KV layout/model")
+            # Drain even cancelled transfers to keep the ordered NCCL wire in sync.
+            self.channel.submit({"meta": m})
+        elif kind == "final" and rid in self.jobs:
+            job = self.jobs[rid]
+            if job["wire"] == wire and not job["retiring"]:
+                job["final"] = m
+                self.maybe_commit(job)
+        elif kind == "cancel" and rid in self.jobs:
+            self.remove(rid)
+            self.state(rid, "cancelled")
+
+    @torch.inference_mode()
+    def receive_chunk(self, message):
+        meta, payload = message["meta"], message.pop("payload")
+        wire = meta["rid"]
+        rid = self.rebuilding.get(wire, wire)
+        job = self.jobs.get(rid)
+        if not job or job["retiring"] or job["wire"] != wire:
+            return
+        start, length = meta["start"], meta["valid_tokens"]
+        if (job["phase"] != "receiving" or meta["seq"] != job["scheduled_chunks"]
+                or start != job["scheduled_tokens"] or start % self.block or length <= 0
+                or start + length > job["wire_target"] or payload.shape[2] != ceil(length/self.block)):
+            raise ValueError("Invalid chunk boundary or duplicate KV")
+        pos = start // self.block
+        begin = time.monotonic()
+        with torch.cuda.stream(self.import_stream):
+            if job["cpu_pages"]:
+                host = torch.empty_like(payload, device="cpu", pin_memory=True)
+                host.copy_(payload, non_blocking=True)
+                job["staging"].append((pos, host))
+            else:
+                self.unpack(job["req"], pos, payload)
+            ready = self.import_stream.record_event()
+        job["scheduled_tokens"] += length
+        job["scheduled_chunks"] += 1
+        job["pending_imports"] += 1
+        self.imports.append((ready, job, meta, payload, begin))
+
+    def unpack(self, req, pos, payload):
+        pages = req.block_ids[pos:pos+payload.shape[2]]
+        if self.page_copier:
+            self.page_copier.unpack(pages, payload)
+        else:
+            unpack_pages(self.caches, pages, payload)
+
+    def poll_imports(self):
+        while self.imports and self.imports[0][0].query():
+            ready, job, meta, payload, begin = self.imports.popleft()
+            rid = job["req"].request_id
+            job["pending_imports"] -= 1
+            if job["retiring"]:
+                self.reap(rid)
+                continue
+            if not job["received_chunks"] and job["wire"] == rid:
+                self.state(rid, "first_kv")
+            job["received_tokens"] += meta["valid_tokens"]
+            job["received_chunks"] += 1
+            job["ready_event"] = ready
+            if job["cpu_pages"]:
+                self.event("stage_copy", rid, direction="L1->L2", bytes=payload.numel()*payload.element_size(),
+                           elapsed_ms=1000*(time.monotonic()-begin))
+            self.state(rid, "received_chunk", chunk_seq=meta["seq"], received_tokens=job["received_tokens"])
+            self.outgoing.put(dict(kind="chunk_ack", rid=meta["rid"], seq=meta["seq"]))
+            self.maybe_commit(job)
+
+    def maybe_commit(self, job):
+        if (job["phase"] != "receiving" or job["retiring"] or job["final"] is None
+                or job["received_tokens"] != job["wire_target"] or job["pending_imports"]
+                or job["received_chunks"] != job["final"]["chunks"]):
+            return
+        req = job["req"]
+        rid = req.request_id
+        if job["cpu_pages"]:
+            job["phase"] = "staged"
+            self.staged.append(rid)
+            self.state(rid, "wait_promote")
+            return
+        if job["ready_event"] is None:
+            job["ready_event"] = self.import_stream.record_event()
+        job["phase"] = "active"
+        self.outgoing.put(dict(kind="commit_ack", rid=job["wire"]))
+        if job["wire"] != rid:
+            self.rebuilding.pop(job["wire"])
+            job["wire"] = rid
+            self.restored(job, "prefill")
+            return
+        req.num_computed_tokens = req.prompt_len
+        job["committed"] = True
+        if self.profile:
+            self.profile.mark_commit(rid)
+        self.state(rid, "commit")
+        self.decoding.append(rid)
+        self.emit(job, job["final"]["first_token"])
+
+    @torch.inference_mode()
+    def promote(self, job):
+        req, kv = job["req"], self.kv
+        rid = req.request_id
+        count = job["target"] - len(req.block_ids)
+        if kv.available - self.cfg.efloor_blocks <= count or not kv.ensure(req, job["target"]):
+            return False
+        self.occupancy(job, count, "promotion")
+        job["phase"] = "promoting"
+        job["copy_start"] = time.monotonic()
+        with torch.cuda.stream(self.import_stream):
+            for pos, host in job["staging"]:
+                self.unpack(req, pos, host.to(self.device, non_blocking=True))
+            job["pending_copy"] = self.import_stream.record_event()
+        return True
+
+    def free_stage(self, job):
+        if job["cpu_pages"]:
+            self.event("stage_pages", job["req"].request_id, delta=-job["cpu_pages"])
+            self.kv.release_host(job["cpu_pages"])
+            job["cpu_pages"] = 0
+            job["staging"].clear()
+
+    def stall(self, action, rid):
+        event = getattr(self.stalls, action)(rid, time.monotonic())
+        if event:
+            self.event("stall", rid, **event)
+
+    def emit(self, job, token):
+        req = job["req"]
+        if not req.output_ids or not req.num_computed_tokens % self.block:
+            self.kv.publish(req, req.num_computed_tokens)
+        if req.output_ids:
+            self.stall("progress", req.request_id)
+        super().emit(job, token)
+
+    def reap(self, rid):
+        job = self.jobs.get(rid)
+        if (not job or not job["retiring"] or job["pending_imports"] or job["pending_copy"]
+                or job["phase"] == "saving" or any(s.req.request_id == rid for s in self.inflight)):
+            return
+        for q in (self.waiting, self.staged, self.retracted):
+            if rid in q:
+                q.remove(rid)
+        if job["wire"] != rid:
+            self.rebuilding.pop(job["wire"], None)
+            self.outgoing.put(dict(kind="failed", rid=job["wire"], error="cancelled"))
+        self.stall("finish", rid)
+        self.free_stage(job)
+        self.drop_snapshot(job)
+        self.occupancy(job, 0, "retire")
+        self.release(rid)
+
+
+    def preempt(self, deficit, needs):
+        kv, cfg = self.kv, self.cfg
+        protected = self.stalls.protected(time.monotonic())
+        active, state = [], {}
+        for rid in self.decoding:
+            req = self.jobs[rid]["req"]
+            for i, page in enumerate(req.block_ids):
+                state[page] = PageState(kv.ref_cnt[page], kv.backed(page)
+                                        or i*self.block >= req.num_computed_tokens, kv.busy(page))
+            active.append(Active(rid, len(req.output_ids), req.prompt_len, req.block_ids,
+                                 needs.get(rid, 0), rid in protected))
+        plan = choose_victims(active, state, deficit, joint=cfg.variant in ("C", "D"),
+                              G=cfg.cost_reference, lam=cfg.cost_weight, t_step=self.t_step,
+                              t_out=self.t_out, budget_ms=cfg.decision_budget_ms)
+        if not plan.victims:
+            return False
+        self.decision_id += 1
+        self.event("preempt_plan", decision_id=self.decision_id, **plan.metrics())
+        t0 = time.monotonic()
+        # Snapshot only pages with valid KV whose last live owner is going
+        # away. An outside owner can keep a prefix resident. Relock or rebuild
+        # it from actual tokens on resume, never trust an old physical ID.
+        copies = {}
+        for rid in plan.victims:
+            job = self.jobs[rid]
+            req = job["req"]
+            self.decoding.remove(rid)
+            self.stall("pause", rid)
+            job["phase"] = "saving"
+            for page in req.block_ids[:ceil(req.num_computed_tokens / self.block)]:
+                if page not in copies:
+                    handle = kv.retain_host(page)
+                    owned = False
+                    if handle is None and page in plan.release and kv.claim_host(1):
+                        handle = self.transfers.host_page()
+                        self.transfers.copy(page, handle, to_host=True)
+                        owned = True
+                    copies[page] = dict(handle=handle, owned=owned, refs=0)
+                entry = copies[page]
+                entry["refs"] += 1
+                job["snapshot"].append(entry)
+        written = sum(int(c["owned"]) for c in copies.values())
+        self.decision = (plan, self.transfers.stream.record_event(), written, t0)
+        return True
+
+    def finish_preempt(self):
+        plan, fence, written, start = self.decision
+        if not fence.query():
+            return
+        before = self.kv.num_free
+        rebuild = []
+        for rid in plan.victims:
+            job = self.jobs[rid]
+            req = job["req"]
+            self.kv.free_request(req, discard=True)
+            job["phase"] = "paused"
+            self.retracted.append(rid)
+            if any(p["handle"] is None for p in job["snapshot"]):
+                rebuild.append(rid)
+        elapsed = 1000*(time.monotonic()-start)
+        if written:
+            self.t_out = .9*self.t_out + .1*elapsed/written
+        self.event("preempt_done", decision_id=self.decision_id, victims=list(plan.victims),
+                   release_pages=self.kv.num_free-before, writeback_pages=written,
+                   bytes=written*self.page_bytes, elapsed_ms=elapsed, recompute=rebuild)
+        self.decision = None
+        for rid in plan.victims:
+            self.reap(rid)
+
+    def drop_snapshot(self, job):
+        for p in job["snapshot"]:
+            p["refs"] -= 1
+            if not p["refs"]:
+                if p["owned"]:
+                    self.kv.release_host(1)
+                elif p["handle"] is not None:
+                    self.kv.drop_host(p["handle"])
+        job["snapshot"].clear()
+
+    def recover(self, rid):
+        kv, job = self.kv, self.jobs[rid]
+        req = job["req"]
+        target = ceil((req.num_computed_tokens + 1) / self.block)
+        if target > kv.total:
+            self.fail(rid, "context_too_large")
+            return
+        locked = kv.relock(req, req.num_computed_tokens)
+        if not kv.ensure(req, target):
+            kv.free_request(req, discard=False)
+            return
+        job["copy_start"] = time.monotonic()
+        missing = job["snapshot"][locked:]
+        job["recovery_tokens"] = req.num_computed_tokens - locked*self.block
+        if any(p["handle"] is None for p in missing):
+            # Recompute ONLY this request's real, already-consumed history. The
+            # last sampled token remains the pending input to its next step.
+            self.drop_snapshot(job)
+            self.recovery_id += 1
+            wire = f"rebuild:{rid}:{self.recovery_id}"
+            self.rebuilding[wire] = rid
+            job["wire"] = wire
+            self.init_wire(job, locked*self.block, req.num_computed_tokens, "gpu")
+            self.outgoing.put(dict(kind="rebuild", rid=wire, matched=locked*self.block,
+                                   ids=req.token_ids[:req.num_computed_tokens], deadline=job["deadline"],
+                                   params=dict(max_tokens=1, temperature=0, ignore_eos=True)))
+            return
+        for i, p in enumerate(missing, start=locked):
+            page = req.block_ids[i]
+            if p["owned"]:
+                self.transfers.copy(page, p["handle"], to_host=False, stream=self.import_stream)
+            else:
+                kv.read_host(p["handle"], page, self.import_stream)
+        job["phase"] = "restoring"
+        job["pending_copy"] = self.import_stream.record_event()
+
+    def restored(self, job, source):
+        req = job["req"]
+        rid = req.request_id
+        self.drop_snapshot(job)
+        self.kv.publish(req, req.num_computed_tokens)
+        self.retracted.remove(rid)
+        if job["expanding"]:
+            job["expanding"] = False
+            self.state(rid, "expanded", blocks=1, recovery=True)
+        job.update(phase="active", needs_import_wait=True)
+        self.event("recover", rid, source=source, tokens=job["recovery_tokens"],
+                   bytes=ceil(job["recovery_tokens"]/self.block)*self.page_bytes,
+                   elapsed_ms=1000*(time.monotonic()-job["copy_start"]))
+        self.stall("resume", rid)
+        self.decoding.insert(0, rid)
+
+    def copies(self, now):
+        for rid, job in list(self.jobs.items()):
+            if now >= job["deadline"] and not job["retiring"]:
+                self.fail(rid, "request_timeout")
+            fence = job["pending_copy"]
+            if fence is None or not fence.query():
+                continue
+            job.update(pending_copy=None, ready_event=fence)
+            if job["retiring"]:
+                self.reap(rid)
+            elif job["phase"] == "restoring":
+                self.restored(job, "host")
+            else:
+                self.event("stage_copy", rid, direction="L2->L1", bytes=job["cpu_pages"]*self.page_bytes,
+                           elapsed_ms=1000*(time.monotonic()-job["copy_start"]))
+                self.free_stage(job)
+                self.state(rid, "promoted")
+                job["phase"] = "receiving"
+                self.maybe_commit(job)
+
+    def expand(self):
+        kv = self.kv
+        needs = {}
+        for rid in list(self.decoding)[:self.cfg.max_num_seqs]:
+            job = self.jobs[rid]
+            req = job["req"]
+            if req.num_computed_tokens == len(req.block_ids)*self.block:
+                if len(req.block_ids) == kv.total:
+                    self.fail(rid, "context_too_large")
+                    continue
+                needs[rid] = 1
+                if not job["expanding"]:
+                    self.state(rid, "wait_expand")
+                    job["expanding"] = True
+        if not needs:
+            return True
+        if not kv.reclaim(len(needs)):
+            if kv.evicting:
+                return False
+            if self.preempt(len(needs)-kv.num_free, needs):
+                return False
+        for rid in needs:
+            req = self.jobs[rid]["req"]
+            if not kv.ensure(req, len(req.block_ids)+1):
+                return False
+            self.jobs[rid]["expanding"] = False
+            self.state(rid, "expanded", blocks=1)
+        return True
+
+    def admit(self, now):
+        if self.retracted:
+            rid = min(self.retracted, key=lambda r: self.stalls.priority(r, now))
+            if self.jobs[rid]["phase"] == "paused":
+                self.recover(rid)
+            return
+        while self.staged:
+            rid = self.staged[0]
+            if not self.promote(self.jobs[rid]):
+                return
+            self.staged.popleft()
+        while self.waiting:
+            if any(j["cpu_pages"] and j["req"].block_ids and
+                   j["phase"] == "receiving" for j in self.jobs.values()):
+                break
+            rid = self.waiting[0]
+            if not self.reserve(self.jobs[rid]):
+                break
+            if self.waiting and self.waiting[0] == rid:
+                self.waiting.popleft()
+
+    def submit(self):
+        batch, events = [], []
+        for rid in self.decoding:
+            job = self.jobs[rid]
+            req = job["req"]
+            if req.num_computed_tokens >= len(req.block_ids)*self.block:
+                continue
+            if job["needs_import_wait"]:
+                events.append(job["ready_event"])
+                job["needs_import_wait"] = False
+            if not job["entered"]:
+                self.state(rid, "first_decode")
+                self.occupancy(job, 0, "first_decode")
+                job["entered"] = True
+            batch.append(ScheduledRequest(req, req.num_computed_tokens, 1))
+            if len(batch) == min(self.cfg.max_num_seqs, self.cfg.max_batched_tokens):
+                break
+        if batch:
+            self.inflight = batch
+            self.event("decode_batch", batch=len(batch), rids=[item.req.request_id for item in batch])
+            self.forward_start = time.monotonic()
+            self.executor.submit(batch, dict(decoding=len(self.decoding), not_selected=len(self.decoding)-len(batch),
+                wait_reserve=len(self.waiting), wait_expand=0, free_kv_blocks=self.kv.num_free), events)
+            if self.waiting:
+                self.kv.prefetch([self.jobs[r]["req"] for r in list(self.waiting)[:self.cfg.prefetch_k]],
+                                 self.cfg.prefetch_k, reserved=self.cfg.efloor_blocks)
+
+    def control_loop(self):
+        self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
+        while not self.executor.stopping.is_set():
+            self.wakeup.clear()
+            if self.inbox.error:
+                raise RuntimeError(self.inbox.error)
+            for m in drain(self.commands):
+                if m["kind"] == "stop":
+                    return
+                if m["kind"] == "reset":
+                    self.reset(m)
+            self.kv.poll()
+            for m in drain(self.incoming):
+                self.message(m)
+            self.poll_imports()
+            for m in drain(self.completed, limit=max(0, 2-len(self.imports))):
+                if m["kind"] == "transport_error":
+                    raise RuntimeError(m["error"])
+                self.receive_chunk(m)
+            self.poll_imports()
+            self.poll_decode()
+            now = time.monotonic()
+            if not self.inflight and self.forward_start is not None:
+                self.t_step = .9*self.t_step + .1*1000*(now-self.forward_start)
+                self.forward_start = None
+            self.copies(now)
+            if self.decision:
+                self.finish_preempt()
+            if not self.decision:
+                if self.inflight:
+                    if not self.retracted:
+                        self.admit(now)
+                else:
+                    if self.expand():
+                        self.admit(now)
+                    if not self.decision:
+                        self.submit()
+            self.metrics(wait_reserve=len(self.waiting), wait_promote=len(self.staged),
+                         wait_expand=sum(j["expanding"] for j in self.jobs.values()),
+                         retracted=len(self.retracted), decoding=len(self.decoding),
+                         forward_inflight=len(self.inflight), pending_imports=len(self.imports))
+            poll = (self.imports or self.decode_result is not None or self.kv.pending or self.decision
+                    or any(j["pending_copy"] for j in self.jobs.values()))
+            self.wakeup.wait(.0005 if poll else .01)
+

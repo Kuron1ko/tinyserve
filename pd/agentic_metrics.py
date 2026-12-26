@@ -94,10 +94,10 @@ def summarize_group(rows, duration_s, slo):
         client_dispatch_lag_ms_p99=quantiles(r["dispatch_lag_s"] * 1000 for r in rows)["p99"],
         actual_arrival_rps=(len(sends) - 1) / span if span else None,
         simultaneous_arrival=len(sends) > 1 and not span,
-        completion_rps=result["succeeded"] / duration_s,
-        output_tokens_per_s=lengths["succeeded"]["total_received_output_tokens"] / duration_s,
+        completion_rps=result["succeeded"] / duration_s if rows else None,
+        output_tokens_per_s=lengths["succeeded"]["total_received_output_tokens"] / duration_s if rows else None,
         slo_met=met, slo_rate=met / len(rows) if slo and rows else None,
-        goodput_rps=met / duration_s if slo else None,
+        goodput_rps=met / duration_s if slo and rows else None,
     )
     return result
 

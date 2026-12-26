@@ -44,7 +44,19 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
     @app.get("/metrics")
     async def metrics():
         r = holder["runtime"]
-        return {"workers": r.metrics, "inflight_requests": len(r.streams), "transport": cfg.transport}
+        return {"workers": r.metrics, "inflight_requests": len(r.streams), "transport": cfg.transport,
+                "variant": getattr(getattr(r, "config", cfg), "variant", "V1"),
+                "directory": r.directory.stats() if getattr(r, "directory", None) else None}
+
+    if getattr(cfg, "experiment_reset", 0) and cfg.variant != "V1":
+        @app.post("/v2/reset")
+        async def reset(request: Request):
+            if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+                return JSONResponse({"error": "loopback only"}, status_code=403)
+            try:
+                return await holder["runtime"].reset_experiment(await request.json())
+            except (ValueError, TypeError, RuntimeError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
 
     @app.get("/v1/models")
     async def models():
@@ -54,6 +66,11 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
         handler_start = time.monotonic()
         try:
             body = await request.json()
+            metadata = {}
+            if getattr(cfg, "variant", "V1") != "V1":
+                metadata = dict(session=str(body.get("x_session_id", "")),
+                                turn=int(body.get("x_turn", 0)),
+                                client_id=str(body.get("x_request_id", "")))
             if chat:
                 prompt = tokenizer.apply_chat_template(body["messages"], tokenize=False,
                     add_generation_prompt=True, **body.get("chat_template_kwargs", {}))
@@ -118,7 +135,7 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
         if body.get("stream", False):
             async def events():
                 try:
-                    async with aclosing(runtime.generate(ids, params, rid)) as stream:
+                    async with aclosing(runtime.generate(ids, params, rid, **metadata)) as stream:
                         async for event in stream:
                             if await request.is_disconnected():
                                 return
@@ -132,7 +149,7 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
             return StreamingResponse(events(), media_type="text/event-stream")
         try:
             final = None
-            async with aclosing(runtime.generate(ids, params, rid)) as stream:
+            async with aclosing(runtime.generate(ids, params, rid, **metadata)) as stream:
                 async for event in stream:
                     if await request.is_disconnected():
                         return JSONResponse({"error": {"message": "client_cancelled"}}, status_code=499)
@@ -175,6 +192,8 @@ def build_parser(description=__doc__):
 
 
 def config_from_args(parser, args):
+    if args.experiment_reset and args.host not in ("127.0.0.1", "::1"):
+        parser.error("--experiment-reset requires a loopback listener")
     values = {f.name: getattr(args, f.name) for f in fields(PDConfig)}
     try:
         values["devices"] = tuple(int(v) for v in args.devices.split(","))

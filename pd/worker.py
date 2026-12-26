@@ -1,4 +1,5 @@
 """Separate P/D processes; controllers own request/page state, D forwards run separately."""
+import os
 import queue
 import threading
 import time
@@ -86,6 +87,9 @@ class Worker:
         now = time.monotonic()
         if now - self.last_metrics >= .25:
             self.last_metrics = now
+            if Path("/proc/self/statm").exists():
+                fields.update(process_cpu_s=time.process_time(), pid=os.getpid(),
+                              rss_bytes=int(Path("/proc/self/statm").read_text().split()[1])*os.sysconf("SC_PAGE_SIZE"))
             self.event("metrics", free_kv_blocks=self.engine.kv.num_free,
                        total_kv_blocks=len(self.engine.kv.ref_cnt) - 1,
                        requests=len(self.jobs), attention_backend=self.engine.cfg.attention_backend,
@@ -206,6 +210,14 @@ class PrefillWorker(Worker):
             job["final_sent"] = True
             self.state(job["req"].request_id, "wait_commit")
 
+    def grant(self, job, message):
+        job["reservation"] = True
+        self.state(message["rid"], "reserved", blocks=message["blocks"])
+        self.flush(job)
+
+    def maintenance(self, paused):
+        return paused
+
     def run(self):
         self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
         running = True
@@ -215,6 +227,8 @@ class PrefillWorker(Worker):
             for m in drain(self.commands):
                 if m["kind"] == "stop":
                     running = False
+                elif m["kind"] == "reset":
+                    self.reset(m)
                 elif m["kind"] == "cancel":
                     self.cancel(m["rid"], "client_cancelled")
                 elif len(self.waiting) >= self.cfg.max_queued_requests:
@@ -224,13 +238,17 @@ class PrefillWorker(Worker):
                     if self.profile:
                         self.state(m["rid"], "queued_prefill")
             for m in drain(self.incoming):
+                if m["kind"] == "rebuild":
+                    self.waiting.appendleft(m)
+                    continue
+                if m["kind"] == "failed" and m["rid"] not in self.jobs:
+                    self.cancel(m["rid"], m["error"])
+                    continue
                 job = self.jobs.get(m.get("rid"))
                 if not job:
                     continue
                 if m["kind"] == "grant":
-                    job["reservation"] = True
-                    self.state(m["rid"], "reserved", blocks=m["blocks"])
-                    self.flush(job)
+                    self.grant(job, m)
                 elif m["kind"] == "chunk_ack":
                     job["unacked"].pop(m["seq"], None)
                 elif m["kind"] == "commit_ack":
@@ -259,7 +277,7 @@ class PrefillWorker(Worker):
             pending_pages = {p for job in self.jobs.values() if not job["cancelled"].is_set()
                              for pages in job["unacked"].values() for p in pages}
             pending_bytes = len(pending_pages) * self.page_bytes
-            paused = self.pressure.update(pending_bytes)
+            paused = self.maintenance(self.pressure.update(pending_bytes))
             self.metrics(short=len(self.scheduler.short), active_long=len(self.scheduler.active),
                          waiting_long=len(self.scheduler.waiting), waiting_admission=len(self.waiting),
                          prefill_policy=self.cfg.prefill_policy, fifo_queued=len(self.scheduler.fifo),
@@ -284,6 +302,7 @@ class PrefillWorker(Worker):
                 req = self.jobs[item.request_id]["req"]
                 batch.append(ScheduledRequest(req, item.start, item.count))
                 req.num_computed_tokens = item.start + item.count
+            start_s = time.monotonic()
             if self.profile:
                 tokens, _ = self.profile.run(self.engine.runner, batch, {
                     "short": len(self.scheduler.short), "active_long": len(self.scheduler.active),
@@ -298,7 +317,7 @@ class PrefillWorker(Worker):
             samples = iter(tokens)
             for item in plan:
                 job = self.jobs[item.request_id]
-                self.event("prefill_step", item.request_id, start=item.start, tokens=item.count)
+                self.event("prefill_step", item.request_id, start=item.start, tokens=item.count, start_s=start_s)
                 if job["req"].num_computed_tokens == job["req"].prompt_len:
                     job["final"] = next(samples)
                 self.enqueue_ready(job, ready)
@@ -613,7 +632,11 @@ def worker_main(cfg, rank, init_method, commands, outgoing, incoming, results):
         torch.cuda.set_device(cfg.devices[rank])
         dist.init_process_group(cfg.transport, init_method=init_method, rank=rank, world_size=2,
                                 timeout=timedelta(seconds=cfg.communication_timeout_s))
-        worker = (PrefillWorker if rank == 0 else DecodeWorker)(cfg, rank, commands, outgoing, incoming, results)
+        workers = (PrefillWorker, DecodeWorker)
+        if cfg.variant != "V1":
+            from .v2_workers import V2Prefill, V2Decode
+            workers = (V2Prefill, V2Decode)
+        worker = workers[rank](cfg, rank, commands, outgoing, incoming, results)
         worker.run()
     except BaseException:
         results.put({"kind": "fatal", "role": "P" if rank == 0 else "D",

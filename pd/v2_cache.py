@@ -481,7 +481,7 @@ class RadixKV:
                 self._move(node, out=False, reason=reason)
             yield node, 2
 
-    def acquire(self, req, session="", now=None, limit=None):
+    def acquire(self, req, session="", now=None, limit=None, *, provisional=False):
         """Lock a continuous immutable prefix. None means poll and retry.
 
         Hidden references protect both the existing hit and the pending L2
@@ -508,13 +508,29 @@ class RadixKV:
         req.block_ids.extend(lease.waiting)
         lease.waiting = None
         lease.scheduled = lease.published = len(req.block_ids)
+        if provisional:
+            return lease.levels.count(1), lease.levels.count(2)
+        return self.confirm(req, count)
+
+    def confirm(self, req, count=None):
+        """Account a provisional prefix only when it becomes a usable grant."""
+        lease = req._v2_lease
+        if count is None:
+            count = self._limit(req, None)
         l1, l2 = lease.levels.count(1), lease.levels.count(2)
         self._totals["l1_hits"] += l1
         self._totals["l2_hits"] += l2
         self._log("cache_lookup", rid=req.request_id, session=lease.session,
                   l1_pages=l1, l2_pages=l2, keys=lease.keys.copy(), levels=lease.levels,
-                  matched_tokens=len(req.block_ids) * self.block_size, limit=count, reason="demand")
+                  matched_tokens=(l1+l2) * self.block_size, limit=count, reason="demand")
         return l1, l2
+
+    def abort_lookup(self, req):
+        """Drop ungranted pins without counting an early end of this turn."""
+        lease = getattr(req, "_v2_lease", None)
+        if lease is not None:
+            lease.session = ""
+            self.free_request(req)
 
     def relock(self, req, valid_tokens):
         """Reacquire only resident L1 pages, including real Decode history."""
