@@ -99,3 +99,35 @@ python scripts/report_v2.py --root artifacts/lab/limited --window-s 5 \
 按种子先做配对差，再报中位数和范围。链接的代码版本、配置生成器和回放哈希用于复核。逐 token 时刻、设备采样、请求记录、日志以及自动生成的明细表只保存在本地实验目录。
 
 离线复核脚本在服务版本冻结后添加，用当前分支运行。它独立检查请求依赖、每个成功请求的原始传输量及序号、唯一 commit、输出长度与逐 token 哈希、引用计数和排空后的资源。重建流量独立计量。V1 缺少 V2 事件，只检查工作量、依赖与排空，另在配对报告中按输出哈希做回归核对。
+
+使用当前分支的离线汇总脚本时，同目录还会生成 `report.groups.csv`。按负载、版本对和 `group` 筛选全部、短输入、长输入、首轮或续轮。比率的原始值为 0–1，配对差单位为百分点。相对改善只对非零基线计算，每列的 `n` 是可计算的种子数。空值表示没有有效观测。子组吞吐均以该轮的完整时长作分母。单轮样本数和失败数见同组的 `requests`、`failed`、`ttft_ms.samples`、`itl_ms.samples`、`max_gap_ms.samples` 行。
+
+## 4. 额外的扩页诊断
+
+原定矩阵中生成长度常被 256 token 的余量覆盖。为单独观察抢占，在正式方案冻结后增加以下诊断，不改正式组的样本、参数或统计。仅用校准集中首轮输出最长的三个根，各保留首轮，合计 87 个输入页，D 限为 89 页。关闭预留余量和扩页保底，观察输出增长跨页时的暂停与恢复。三条首轮没有共享整页，不能测试共享子树联合释放的性能。以实际触发次数为准。
+
+等主组释放 0、1 卡后执行，保持设备采样。该组没有参与调参或正式结论。
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+p = Path('artifacts/frozen')
+with (p/'calibration.jsonl').open() as f:
+    roots = sorted(map(json.loads, f), key=lambda r: (-r['turns'][0]['output_tokens'], r['root_id']))[:3]
+selected = Path('artifacts/plans/expansion.roots')
+selected.write_text(''.join(r['root_id']+'\n' for r in roots))
+config = json.loads(Path('artifacts/plans/main.json').read_bytes())
+config.update(workload_file=str(p/'calibration.jsonl'), roots_file=str(selected),
+              suites=[dict(name='expand', variants=['B','C1','C'], seeds=list(range(5)), rate=30,
+                           first_turn_only=True, settings=dict(gpu_pages_d=89, headroom_tokens=0, efloor_blocks=0))])
+Path('artifacts/plans/expansion.json').write_text(json.dumps(config, indent=2)+'\n')
+PY
+python scripts/v2_series.py --config artifacts/plans/expansion.json \
+  --root artifacts/lab/expansion --devices 0,1
+python scripts/v2_resources.py --input artifacts/lab/gpu.jsonl \
+  --summarize artifacts/lab/expansion --devices 0,1
+python scripts/audit_v2_runs.py artifacts/lab/expansion
+python scripts/report_v2.py --root artifacts/lab/expansion \
+  --window-s 5 --output artifacts/lab/expansion/report.md
+```
