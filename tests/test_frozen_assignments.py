@@ -13,7 +13,6 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from bench_replicas import audit_requests
 from frozen_assignments import check_replicas, engine_args, load_source, validate_plan
 
 
@@ -115,10 +114,11 @@ class FrozenAssignmentTests(unittest.TestCase):
             asyncio.run(bench_pd.run(args))
         self.assertEqual(warm,["replica0","replica1"])
         self.assertEqual(measured,{0:"replica1",1:"replica1",2:"replica0"})
-        audit = audit_requests(out.parent,plan,self.backends)
-        self.assertEqual(audit["direct_assigned"],[1,2])
-        self.assertEqual(audit["assignment_sha256"],plan["assignment_sha256"])
-        self.assertEqual(audit["failure_reasons"],{"offline test":1})
+        rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+        self.assertEqual([row["backend_index"] for row in rows], ["1","1","0"])
+        self.assertEqual([row["url"] for row in rows], [self.backends[i] for i in (1,1,0)])
+        self.assertTrue(all(row["assignment_sha256"] == plan["assignment_sha256"] for row in rows))
+        self.assertEqual([row["error"] for row in rows if not row["ok"]], ["offline test"])
         self.assertEqual(json.loads(out.with_suffix(".summary.json").read_bytes())["succeeded"],2)
 
 

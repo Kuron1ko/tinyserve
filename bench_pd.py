@@ -206,7 +206,7 @@ def main():
     p.add_argument("--shared-prefix-tokens", type=int, default=0)
     p.add_argument("--output-tokens", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--assignment-plan", help="Validated offline request-to-replica plan from bench_replicas.py")
+    p.add_argument("--assignment-plan", help="Validated offline request-to-replica plan (scripts/frozen_assignments.py)")
     p.add_argument("--timeout", type=float, default=120)
     p.add_argument("--output", default="artifacts/pd_bench.jsonl")
     args = p.parse_args()

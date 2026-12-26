@@ -32,9 +32,9 @@ def stop(process, timeout=45):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--workload-file", default="artifacts/workloads/xsum_input_heavy_mixed_300.jsonl")
-    parser.add_argument("--requests", type=int, default=100)
-    parser.add_argument("--rate", type=float, default=4)
+    parser.add_argument("--workload-file", required=True, help="Pretokenized JSONL with a matching .meta.json file")
+    parser.add_argument("--requests", type=int, required=True)
+    parser.add_argument("--rate", type=float, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--devices", default="0,1")
     parser.add_argument("--transport", choices=("nccl", "gloo"), default="nccl")

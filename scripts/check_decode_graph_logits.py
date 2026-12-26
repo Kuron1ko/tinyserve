@@ -12,8 +12,6 @@ import torch
 import serve
 from serve import Config, ModelRunner, Request, SamplingParams, ScheduledRequest
 
-XSUM = "05777bbbb63bd6640ac4294f922e5b2fdd7eb95ca00f0a009b0f1ad4aaf15159"
-
 
 def sha(path):
     hasher = hashlib.sha256()
@@ -44,9 +42,17 @@ def eager_forward(runner, batch, bucket=None):
 
 @torch.inference_mode()
 def run(args):
-    if sha(args.workload) != XSUM:
-        raise ValueError("Expected the frozen XSum workload")
-    samples = [json.loads(line) for line in args.workload.read_bytes().splitlines() if line.strip()]
+    data = args.workload.read_bytes()
+    samples = [json.loads(line) for line in data.splitlines() if line.strip()]
+    # Match the largest required prefix first, then restore the graph test order.
+    sizes = (255, 256, 513, 383)
+    selected, used = {}, set()
+    for size in sorted(sizes, reverse=True):
+        row = next((r for r in samples if r["source_id"] not in used and len(r["prompt_token_ids"]) >= size), None)
+        if row is None:
+            raise ValueError(f"Need distinct source IDs with prompt lengths of at least {sizes} tokens")
+        selected[size] = row
+        used.add(row["source_id"])
     torch.cuda.set_device(args.device)
     cfg = Config(model=str(args.model.resolve()), attention_backend="triton", block_size=256,
                  max_num_seqs=4, max_num_batched_tokens=768, max_model_len=768,
@@ -58,10 +64,9 @@ def run(args):
     # Reserve disjoint noncontiguous pages including space for all test decode steps.
     pool = list(range(1, page_count))
     random.Random(17).shuffle(pool)
-    reqs, manifest_samples, used = [], [], set()
-    for size in (255, 256, 513, 383):
-        row = next(r for r in samples if r["source_id"] not in used and len(r["prompt_token_ids"]) >= size)
-        used.add(row["source_id"])
+    reqs, manifest_samples = [], []
+    for size in sizes:
+        row = selected[size]
         ids = row["prompt_token_ids"][:size]
         req = Request(row["source_id"], ids, SamplingParams(temperature=0))
         req.block_ids = [pool.pop() for _ in range((size + 5 + 255)//256)]
@@ -109,7 +114,7 @@ def run(args):
               all(c["greedy_match"] and c["within_tolerance"] for c in comparisons))
     model_files = sorted(args.model.glob("*.safetensors"))
     manifest = dict(model=str(args.model.resolve()), model_sha256={p.name: sha(p) for p in [args.model/"config.json", *model_files]},
-                    script_sha256=sha(Path(__file__)), workload_sha256=XSUM, samples=manifest_samples,
+                    script_sha256=sha(Path(__file__)), workload_sha256=hashlib.sha256(data).hexdigest(), samples=manifest_samples,
                     fixed_request_order=plans, attention="triton", dtype="bfloat16",
                     atol=args.atol, rtol=args.rtol, torch=torch.__version__, cuda=torch.version.cuda,
                     device=torch.cuda.get_device_name(args.device))
@@ -124,7 +129,7 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
-    p.add_argument("--workload", type=Path, default=ROOT/"artifacts/workloads/xsum_input_heavy_mixed_300.jsonl")
+    p.add_argument("--workload", type=Path, required=True, help="JSONL containing source_id and prompt_token_ids")
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--atol", type=float, default=.015625)

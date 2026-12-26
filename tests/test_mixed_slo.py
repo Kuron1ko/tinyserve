@@ -13,18 +13,19 @@ class RequestSLOTests(unittest.TestCase):
             {"prompt_tokens":72,"ok":False,"token_times_s":[.01]},
             {"prompt_tokens":900,"ok":True,"token_times_s":[.25]},
         ]
-        s = score(rows,(100,250,100),rate=3,elapsed=2)
+        s = score(rows,(100,250,100),rate=3,elapsed=2,short_max_tokens=80)
         self.assertEqual(s["all"]["succeeded"],2)
         self.assertEqual(s["all"]["met"],1)
         self.assertEqual(s["short"]["attainment"],0)
         self.assertEqual(s["long"]["attainment"],1)
         self.assertEqual(s["all"]["goodput_fixed_window_rps"],1)
         self.assertEqual(s["all"]["goodput_wall_rps"],.5)
-        self.assertEqual(score(rows,(100,250,125),3,2)["all"]["met"],2)
+        self.assertEqual(score(rows,(100,250,125),3,2,short_max_tokens=80)["all"]["met"],2)
+        self.assertEqual(score(rows,(100,250,125),3,2,short_max_tokens=900)["all"]["met"],1)
 
     def test_three_seed_median_does_not_pool_successful_requests(self):
         one = lambda times: score([dict(prompt_tokens=200,ok=True,token_times_s=[x]) for x in times],
-                                  (200,500,100),rate=2,elapsed=1)
+                                  (200,500,100),rate=2,elapsed=1,short_max_tokens=200)
         result = summarize_seeds([{"groups":one(times)} for times in ([.1,.1],[.5,.5],[.1,.1])])
         self.assertEqual(result["all"]["met"],4)
         self.assertEqual(result["all"]["attainment_median"],1)

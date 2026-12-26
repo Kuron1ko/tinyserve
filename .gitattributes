@@ -1,4 +1,2 @@
 # Deployment scripts must also work after a Windows checkout.
 *.sh text eol=lf
-# The replay runner identifies the measured calibration by its byte digest.
-calibrations/*.json text eol=lf

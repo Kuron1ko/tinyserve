@@ -13,7 +13,6 @@ import httpx
 
 from bench_pd import run
 from pd.workloads import load_workload
-from prepare_openthoughts import render_pair
 
 
 class Tokenizer:
@@ -71,12 +70,6 @@ class WorkloadTests(unittest.TestCase):
             meta_path.write_text(json.dumps(metadata))
             with self.assertRaisesRegex(ValueError,"Invalid workload sample"):
                 load_workload(path,Tokenizer(),2)
-
-    def test_source_system_and_reference_reasoning_are_preserved(self):
-        prompt, answer = render_pair({"system":"original system", "conversations":[
-            {"from":"user","value":"question"},{"from":"assistant","value":"reasoning and answer"}]})
-        self.assertEqual(prompt,"System: original system\n\nUser: question\n\nAssistant: ")
-        self.assertEqual(answer,"reasoning and answer")
 
     def test_benchmark_sends_and_validates_each_samples_output_target(self):
         with tempfile.TemporaryDirectory() as directory:

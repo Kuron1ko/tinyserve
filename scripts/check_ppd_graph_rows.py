@@ -150,7 +150,7 @@ def run(args):
     data = args.workload.read_bytes()
     samples = [json.loads(line)["prompt_token_ids"] for line in data.splitlines() if line.strip()]
     if len(samples) < 17 or min(map(len, samples[:16])) < 271 or max(map(len, samples[16:])) < 4100:
-        raise ValueError("Use the project's XSum mixed 300 workload")
+        raise ValueError("Need 16 prompts of at least 271 tokens each followed by a prompt of at least 4100 tokens")
     torch.cuda.set_device(args.device)
     cfg = Config(model=str(args.model.resolve()), attention_backend="triton",
                  block_size=256, max_num_seqs=32, max_num_batched_tokens=1024,
@@ -186,7 +186,7 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
-    p.add_argument("--workload", type=Path, default=ROOT / "artifacts/workloads/xsum_input_heavy_mixed_300.jsonl")
+    p.add_argument("--workload", type=Path, required=True, help="JSONL containing prompt_token_ids")
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--warmup", type=int, default=4)
