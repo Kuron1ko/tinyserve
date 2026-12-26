@@ -10,3 +10,4 @@ httpx==0.28.1
 # Bundled data/reporting tools; serving and frozen JSONL replay do not import these.
 datasets==5.1.0
 pandas==2.3.3
+zstandard==0.26.0
