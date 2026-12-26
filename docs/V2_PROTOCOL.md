@@ -131,3 +131,30 @@ python scripts/audit_v2_runs.py artifacts/lab/expansion
 python scripts/report_v2.py --root artifacts/lab/expansion \
   --window-s 5 --output artifacts/lab/expansion/report.md
 ```
+
+## 5. 额外的预计提升对照
+
+在 GPU 受限组发现重复预取后，另用 0、1 卡运行 B 版的配对诊断。固定相同的 GPU 配额、压力因子与 CPU 页数，保留按需提升。每个种子分别运行 `prefetch_k=2` 与 `0`，交替先后顺序。此参数同时作用于 P 和 D，不能据此把全部差异归因于单端。两种设置都在同一卡对重跑，不借用 2、3 卡上的正式 B 版数据。
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+plans = Path('artifacts/plans')
+config = json.loads((plans/'main.json').read_bytes())
+config['settings'].update(gpu_pages_p=192, gpu_pages_d=96)
+config['suites'] = [
+    dict(name=f'k{k}_seed{s}', variants=['B'], seeds=[s], rate=30, settings=dict(prefetch_k=k))
+    for s in range(5) for k in ((2,0) if s%2 == 0 else (0,2))]
+(plans/'prefetch.json').write_text(json.dumps(config, indent=2)+'\n')
+PY
+python scripts/v2_series.py --config artifacts/plans/prefetch.json \
+  --root artifacts/lab/prefetch --devices 0,1
+python scripts/v2_resources.py --input artifacts/lab/gpu.jsonl \
+  --summarize artifacts/lab/prefetch --devices 0,1
+python scripts/audit_v2_runs.py artifacts/lab/prefetch
+python scripts/report_v2_prefetch.py --root artifacts/lab/prefetch \
+  --output artifacts/lab/prefetch.json
+```
+
+最后两步用当前分支执行。脚本先检查计划、服务配置和逐请求身份，再比较每个种子的服务指标。预取量按已完成的历史页提升次数计。D 端提升前排队只统计已完成提升的暂存请求，扣除异步复制启动到控制器观察到完成的时间。优先查看失败数、TTFT P99、ITL P99、用户达标率和实际吞吐，避免用预取次数减少本身评价性能。
