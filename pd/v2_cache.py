@@ -1,0 +1,672 @@
+"""Worker-local, page-granularity Radix tree for V2 Prefill and Decode.
+
+Like SGLang's HiCache, a lookup takes references before admitting work and
+a copy's destination becomes visible only on completion. Every branch is
+addressed by the actual token tuple. Chained digests identify replicas to the
+directory, never authorize a hit. A request's partial tail stays private.
+
+All metadata is owned by the worker loop. Call poll() between scheduling
+iterations. Never wait on a transfer in the scheduler.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import struct
+import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from itertools import islice
+
+from .v2_storage import HostBudget, PageTransfers, Watermarks
+
+
+@dataclass(eq=False)
+class _Node:
+    key: str
+    parent: _Node | None = None
+    tokens: tuple = ()
+    children: dict = field(default_factory=dict)
+    sessions: set = field(default_factory=set)
+    used: float = 0.
+    gpu: int = 0                 # 0 is the runner's reserved null block
+    host: object | None = None
+    moving: str = ""             # "in": GPU invalid, "out": CPU invalid
+    pins: int = 0                # host snapshots retained by the D scheduler
+    replicas: dict = field(default_factory=dict)
+
+
+@dataclass
+class _Session:
+    last: float | None = None
+    intervals: int = 0
+    mean: float = 0.
+    m2: float = 0.
+    previous: tuple = ()
+    reused: int = 0
+    computed: int = 0
+
+    def observe(self, now, keys):
+        if self.last is not None:
+            delta = max(0., now - self.last)
+            self.intervals += 1
+            diff = delta - self.mean
+            self.mean += diff / self.intervals
+            self.m2 += diff * (delta - self.mean)
+            self.computed += len(self.previous)
+            for current, old in zip(keys, self.previous):
+                if current != old:
+                    break
+                self.reused += 1
+        self.previous = ()
+        self.last = now
+
+    def score(self, now, epsilon, fallback):
+        if not self.computed:
+            return fallback
+        if not self.reused:
+            return math.inf
+        age = max(0., now - self.last)
+        variance = max(0., self.m2 / self.intervals)
+        k = self.mean**2 / (self.mean**2 + variance + epsilon**2)
+        return (epsilon + k * abs(self.mean - age) + (1 - k) * age) * self.computed / self.reused
+
+
+@dataclass
+class _Lease:
+    session: str = ""
+    keys: list = field(default_factory=list)
+    waiting: list | None = None
+    levels: list = field(default_factory=list)
+    published: int = 0
+    scheduled: int = 0
+
+
+@dataclass(eq=False)
+class _HostPin:
+    owner: object
+    node: _Node
+    reads: list = field(default_factory=list)
+
+
+class RadixKV:
+    def __init__(self, caches, *, role, namespace, cpu_pages=0, gpu_pages=None,
+                 gpu_high=.95, gpu_low=.8, cpu_high=.95, cpu_low=.8,
+                 weighted=False, epsilon=1., emit=None, history=True,
+                 ssd_high=.95, ssd_low=.8, clock=time.monotonic):
+        self.transfers = PageTransfers(caches)
+        self.page_bytes = self.transfers.page_bytes
+        first = self.transfers.caches[0]
+        self.block_size = first.shape[2]
+        self.total = first.shape[1] - 1 if gpu_pages is None else gpu_pages
+        if not 0 < self.total < first.shape[1]:
+            raise ValueError("GPU pages exclude page zero and must fit the physical cache")
+        if role not in ("P", "D") or not namespace or epsilon <= 0:
+            raise ValueError("Expected a P/D role, namespace and positive epsilon")
+        self.role, self.history, self.weighted = role, history, weighted
+        self._clock, self._emit, self.epsilon = clock, emit, epsilon
+        self.gpu = Watermarks(self.total, gpu_high, gpu_low)
+        self.cpu = Watermarks(cpu_pages, cpu_high, cpu_low)
+        self.ssd = Watermarks(0, ssd_high, ssd_low)
+        self._host = HostBudget(self.cpu)
+        self._free = deque(range(1, self.total + 1))
+        self.ref_cnt = [0] * (self.total + 1)
+        self.versions = self.ref_cnt.copy()
+        self._io = self.ref_cnt.copy()
+        self._owner = [None] * (self.total + 1)
+        identity = f"{namespace}|{self.transfers.shape}|{first.dtype}".encode()
+        self._root = _Node(hashlib.blake2b(identity, digest_size=16).hexdigest())
+        self._pack = struct.Struct(f"<{self.block_size}i").pack
+        self._leaves = {1: set(), 2: set()}
+        self._idle = {1: set(), 2: set()}
+        self._sessions = {}
+        self._epoch = 0
+        self._jobs = []
+        self._outgoing = set()
+        self._drain = {1: False, 2: False}
+        self._blocked = {}
+        self._totals = Counter()
+
+    @property
+    def num_free(self):
+        return len(self._free)
+
+    @property
+    def available(self):
+        return self.num_free + len(self._idle[1])
+
+    @property
+    def host_free(self):
+        return self._host.free
+
+    @property
+    def pending(self):
+        return len(self._jobs)
+
+    @property
+    def evicting(self):
+        return sum(not self.ref_cnt[node.gpu] for node in self._outgoing)
+
+    def key(self, page):
+        node = self._owner[page]
+        return node.key if node else None
+
+    def backed(self, page):
+        node = self._owner[page]
+        return node is not None and node.host is not None and node.moving != "out"
+
+    def busy(self, page):
+        return bool(self._io[page])
+
+    def _log(self, kind, **fields):
+        if self._emit is not None:
+            self._emit(kind, **fields)
+
+    def _location(self, node, level, present):
+        self._epoch += 1
+        if present:
+            node.replicas[level] = version = self._epoch
+        else:
+            version = node.replicas.pop(level)
+        # version orders FIFO updates across the worker. replica_version
+        # pairs the matching add/remove records for this individual copy.
+        self._log("location", key=node.key, parent=node.parent.key,
+                  level=level, present=present, version=self._epoch, replica_version=version)
+
+    def _refresh(self, node):
+        """Refresh just the affected leaf and its parent, never the whole tree."""
+        if node is None or node is self._root:
+            return
+        idle = not node.moving and not self.ref_cnt[node.gpu] and not self._io[node.gpu]
+        for level, resident in ((1, node.gpu), (2, node.host is not None and not node.pins)):
+            eligible = bool(idle and resident)
+            pages = self._idle[level]
+            if eligible != (node in pages):
+                (pages.add if eligible else pages.discard)(node)
+                self._log("cache_idle", level=level, pages=len(pages), page_bytes=self.page_bytes)
+            leaves = self._leaves[level]
+            if eligible and not any(
+                c.gpu if level == 1 else c.host is not None for c in node.children.values()
+            ):
+                leaves.add(node)
+            else:
+                leaves.discard(node)
+
+    def _changed(self, node):
+        self._refresh(node)
+        while node is not self._root and not node.gpu and node.host is None and not node.children:
+            del node.parent.children[node.tokens]
+            node = node.parent
+        self._refresh(node)
+        self._refresh(node.parent)
+
+    def _pin(self, req, page, action):
+        if action == "release":
+            if not self.ref_cnt[page]:
+                raise RuntimeError("Releasing an unowned page")
+            self.ref_cnt[page] -= 1
+        else:
+            self.ref_cnt[page] += 1
+        self._log("cache_ref", rid=req.request_id, page=page, version=self.versions[page],
+                  refs=self.ref_cnt[page], action=action)
+        self._refresh(self._owner[page])
+
+    def _take(self):
+        page = self._free.popleft()
+        self.versions[page] += 1
+        return page
+
+    def _unused(self, page):
+        if not self.ref_cnt[page] and not self._io[page] and self._owner[page] is None:
+            self._free.append(page)
+
+    def _watch(self, fence, pages, callback):
+        for page in pages:
+            self._io[page] += 1
+            self._refresh(self._owner[page])
+        self._jobs.append((fence, pages, callback))
+
+    def _observe(self, req, session, now, keys):
+        if session and not getattr(req, "_v2_observed", False):
+            self._sessions.setdefault(session, _Session()).observe(now, keys)
+            req._v2_observed = True
+
+    def _score(self, node, now):
+        fallback = self.epsilon + max(0., now - node.used)
+        if not self.weighted:
+            return fallback
+        return min((self._sessions[s].score(now, self.epsilon, fallback)
+                    for s in node.sessions if s in self._sessions), default=fallback)
+
+    def _victim(self, candidates):
+        now = self._clock()
+        if self.weighted:
+            return min(candidates, key=lambda n: (-self._score(n, now), n.used, n.key))
+        return min(candidates, key=lambda n: (n.used, n.key))
+
+    def _evict(self, node, level, reason):
+        if node not in self._leaves[level]:
+            raise RuntimeError("Attempted to evict an ineligible Radix page")
+        page = node.gpu
+        score = self._score(node, self._clock())
+        self._log("cache_evict", level=level, key=node.key, page=page,
+                  version=node.replicas[level], reason=reason,
+                  score=score if math.isfinite(score) else None, zero_reuse=math.isinf(score),
+                  session=sorted(node.sessions))
+        self._totals[f"l{level}_evictions"] += 1
+        self._location(node, level, False)
+        if level == 1:
+            self._owner[page] = None
+            node.gpu = 0
+            self._free.append(page)
+        else:
+            node.host = None
+            self._host.release(1)
+        self._changed(node)
+
+    def _room(self, count, reason):
+        """Plan a whole host claim before evicting anything. Snapshot pins,
+        DMA pages and active CPU replicas are never part of this plan.
+        """
+        deficit = count - self.host_free
+        if deficit <= 0:
+            return True
+        if deficit > len(self._idle[2]):
+            return False
+        if deficit == 1 and self._leaves[2]:
+            self._evict(self._victim(self._leaves[2]), 2, reason)
+            return True
+        leaves = self._leaves[2].copy()
+        removed, plan = set(), []
+        while len(plan) < deficit and leaves:
+            node = self._victim(leaves)
+            leaves.remove(node)
+            removed.add(node)
+            plan.append(node)
+            parent = node.parent
+            if parent in self._idle[2] and all(
+                c.host is None or c in removed for c in parent.children.values()
+            ):
+                leaves.add(parent)
+        if len(plan) < deficit:
+            return False
+        for node in plan:
+            self._evict(node, 2, reason)
+        return True
+
+    def claim_host(self, n):
+        return self._room(n, "capacity") and self._host.reserve(n, external=True)
+
+    def release_host(self, n):
+        self._host.release(n, external=True)
+
+    def retain_host(self, page):
+        if not self.backed(page):
+            return None
+        node = self._owner[page]
+        node.pins += 1
+        self._refresh(node)
+        return _HostPin(self, node)
+
+    def read_host(self, handle, page, stream):
+        if handle.owner is not self or not self.ref_cnt[page] or self._owner[page] or self.busy(page):
+            raise ValueError("Expected a live host pin and a private allocated destination")
+        fence = self.transfers.copy(page, handle.node.host, to_host=False, stream=stream)
+        handle.reads.append(fence)
+        self._watch(fence, [page], None)
+        return fence
+
+    def drop_host(self, handle):
+        if handle.owner is not self or any(not f.query() for f in handle.reads):
+            raise ValueError("Invalid host pin or unfinished snapshot read")
+        handle.owner = None
+        handle.node.pins -= 1
+        self._refresh(handle.node)
+
+    def _move(self, node, *, out, reason):
+        """Reserve both ends until completion. A read of the immutable GPU
+        source racing a writeback pins it and cancels the eventual L1 eviction.
+        """
+        start = self._clock()
+        if out:
+            if not self._room(1, reason) or not self._host.reserve(1):
+                self._blocked_once(2, "no_reclaimable_host_leaf")
+                return False
+            self._outgoing.add(node)
+            node.moving = "out"
+        else:
+            node.moving = "in"
+            node.gpu = self._take()
+            self._owner[node.gpu] = node
+        page = node.gpu
+        self._changed(node)
+        try:
+            if out:
+                node.host = self.transfers.host_page()
+                self._refresh(node.parent)
+            fence = self.transfers.copy(page, node.host, to_host=out)
+        except Exception:
+            # On a partial enqueue, ownership cannot be rolled back before
+            # the last successfully submitted copy completes.
+            if self.transfers.stream is not None:
+                self.transfers.stream.synchronize()
+            node.moving = ""
+            if out:
+                node.host = None
+                self._outgoing.remove(node)
+                self._host.release(1)
+            else:
+                self._owner[page] = None
+                self._free.append(page)
+                node.gpu = 0
+            self._changed(node)
+            raise
+
+        def finish():
+            node.moving = ""
+            if out:
+                self._outgoing.remove(node)
+            self._changed(node)
+            self._location(node, 2 if out else 1, True)
+            self._totals["writeback_bytes" if out else "promotion_bytes"] += self.page_bytes
+            self._log("cache_move", direction="L1->L2" if out else "L2->L1",
+                      key=node.key, page=page, bytes=self.page_bytes, reason=reason,
+                      elapsed_ms=(self._clock() - start) * 1000)
+            if out and node in self._leaves[1]:
+                self._evict(node, 1, reason)
+
+        self._watch(fence, [page], finish)
+        return True
+
+    def _blocked_once(self, level, reason):
+        if self._blocked.get(level) != reason:
+            self._blocked[level] = reason
+            self._log("cache_blocked", level=level, reason=reason)
+
+    def reclaim(self, pages, reason="capacity"):
+        """Return true only if the requested TOTAL free pages are usable now."""
+        if pages > self.total:
+            return False
+        while self.num_free + self.evicting < pages:
+            leaves = self._leaves[1]
+            if not leaves:
+                self._blocked_once(1, "waiting_for_io" if self._outgoing else "no_idle_leaf")
+                break
+            backed = [n for n in leaves if n.host is not None]
+            node = self._victim(backed or leaves)
+            if backed or not self.history or not self.cpu.capacity:
+                self._evict(node, 1, reason)
+            elif not self._move(node, out=True, reason=reason):
+                if reason != "capacity" or self._outgoing:
+                    break
+                # L2 can be completely pinned by snapshots that themselves
+                # require L1 to resume. Drop a recomputable idle history leaf
+                # only on hard demand, never as a watermark optimization.
+                self._blocked_once(1, "host_saturated")
+                self._totals["host_saturated"] += 1
+                self._evict(node, 1, "host_saturated")
+            self._blocked.pop(1, None)
+        return self.num_free >= pages
+
+    def _complete_io(self):
+        completed = 0
+        waiting, self._jobs = self._jobs, []
+        for fence, pages, callback in waiting:
+            if not fence.query():
+                self._jobs.append((fence, pages, callback))
+                continue
+            for page in pages:
+                self._io[page] -= 1
+                self._refresh(self._owner[page])
+                self._unused(page)
+            if callback is not None:
+                callback()
+            completed += 1
+        return completed
+
+    def poll(self):
+        completed = self._complete_io()
+        if self.history:
+            if self.total - self.num_free >= self.gpu.start:
+                self._drain[1] = True
+            if self._drain[1]:
+                if self.reclaim(self.total - self.gpu.stop, "watermark"):
+                    self._drain[1] = False
+            if self.cpu.capacity and self._host.used >= self.cpu.start:
+                self._drain[2] = True
+            while self._drain[2] and self._host.used > self.cpu.stop:
+                if not self._leaves[2]:
+                    self._blocked_once(2, "no_reclaimable_host_leaf")
+                    break
+                self._evict(self._victim(self._leaves[2]), 2, "watermark")
+                self._blocked.pop(2, None)
+            if self._host.used <= self.cpu.stop:
+                self._drain[2] = False
+        return completed
+
+    def _pieces(self, req, start, end):
+        b = self.block_size
+        for i in range(start, end):
+            yield tuple(req.token_ids[i*b:(i+1)*b])
+
+    def _extend(self, req, lease, count):
+        parent = lease.keys[-1] if lease.keys else self._root.key
+        for tokens in self._pieces(req, len(lease.keys), count):
+            parent = hashlib.blake2b(bytes.fromhex(parent) + self._pack(*tokens),
+                                     digest_size=16).hexdigest()
+            lease.keys.append(parent)
+
+    def _limit(self, req, limit):
+        count = req.prompt_len if limit is None else min(len(req.token_ids), limit)
+        if self.role == "P":
+            count = min(count, len(req.token_ids) - 1)
+        return max(0, count // self.block_size)
+
+    def _prefix(self, req, count, reason, reserved=0):
+        node = self._root
+        for tokens in self._pieces(req, 0, count):
+            node = node.children.get(tokens)
+            if node is None:
+                return
+            if node.gpu and node.moving != "in":
+                yield node, 1
+                continue
+            if reason == "restore" or node.host is None:
+                return
+            if not node.gpu:
+                # Crossing the high watermark would immediately start eviction.
+                # Outstanding promotions already hold physical destination pages.
+                if (self._drain[1] or self.total - self.num_free + reserved + 1 >= self.gpu.start):
+                    return
+                self._move(node, out=False, reason=reason)
+            yield node, 2
+
+    def acquire(self, req, session="", now=None, limit=None):
+        """Lock a continuous immutable prefix. None means poll and retry.
+
+        Hidden references protect both the existing hit and the pending L2
+        pages. Cancellation via free_request is valid even during this wait.
+        """
+        if req.block_ids:
+            raise ValueError("acquire requires an empty page table")
+        count = self._limit(req, limit)
+        lease = getattr(req, "_v2_lease", None)
+        if lease is None or lease.waiting is None:
+            lease = req._v2_lease = _Lease(session=session, waiting=[])
+            self._extend(req, lease, max(count, req.prompt_len // self.block_size))
+            now = self._clock() if now is None else now
+            self._observe(req, session, now, lease.keys)
+            for node, level in self._prefix(req, count, "demand"):
+                lease.waiting.append(node.gpu)
+                lease.levels.append(level)
+                node.used = now
+                if session:
+                    node.sessions.add(session)
+                self._pin(req, node.gpu, "hit")
+        if any(self._owner[p].moving == "in" for p in lease.waiting):
+            return None
+        req.block_ids.extend(lease.waiting)
+        lease.waiting = None
+        lease.scheduled = lease.published = len(req.block_ids)
+        l1, l2 = lease.levels.count(1), lease.levels.count(2)
+        self._totals["l1_hits"] += l1
+        self._totals["l2_hits"] += l2
+        self._log("cache_lookup", rid=req.request_id, session=lease.session,
+                  l1_pages=l1, l2_pages=l2, keys=lease.keys.copy(), levels=lease.levels,
+                  matched_tokens=len(req.block_ids) * self.block_size, limit=count, reason="demand")
+        return l1, l2
+
+    def relock(self, req, valid_tokens):
+        """Reacquire only resident L1 pages, including real Decode history."""
+        if req.block_ids or getattr(getattr(req, "_v2_lease", None), "waiting", None) is not None:
+            raise ValueError("relock requires an empty page table")
+        count = min(valid_tokens, len(req.token_ids)) // self.block_size
+        lease = req._v2_lease = _Lease(session=getattr(req, "_v2_session", ""))
+        for node, _ in self._prefix(req, count, "restore"):
+            req.block_ids.append(node.gpu)
+            lease.keys.append(node.key)
+            self._pin(req, node.gpu, "hit")
+        lease.published = lease.scheduled = len(req.block_ids)
+        return len(req.block_ids)
+
+    def prefetch(self, requests, k, reserved=0):
+        """Promote only prefixes of the first k queued requests. A prefetch
+        holds I/O pins, never a request lease and never advances a session.
+        """
+        if reserved < 0 or k < 0:
+            raise ValueError("Negative prefetch budget")
+        before = self.num_free
+        for req in islice(requests, k):
+            for _ in self._prefix(req, self._limit(req, None), "prefetch", reserved):
+                pass
+        return before - self.num_free
+
+    def ensure(self, req, total_pages):
+        if getattr(getattr(req, "_v2_lease", None), "waiting", None) is not None:
+            raise ValueError("Cannot allocate while the prefix is still being acquired")
+        need = total_pages - len(req.block_ids)
+        if need <= 0:
+            return True
+        if not self.reclaim(need):
+            return False
+        for _ in range(need):
+            page = self._take()
+            req.block_ids.append(page)
+            self._pin(req, page, "allocate")
+        return True
+
+    def allocate(self, req, n):
+        if n < 0:
+            raise ValueError("Negative token count")
+        b = self.block_size
+        start = req.num_computed_tokens
+        target = (start + n + b - 1) // b
+        # Partial pages are always private. A completed page is immutable,
+        # even if a single reader currently owns it.
+        if n and any(self._owner[p] for p in req.block_ids[start // b:target]):
+            raise ValueError("Writing a cached prefix would corrupt immutable KV")
+        return self.ensure(req, target)
+
+    def publish(self, req, valid_tokens, event=None):
+        """Publish completed whole pages only, after an optional producer fence.
+
+        A simultaneous writer of an already cached prefix keeps its private
+        allocation until release. Never retarget a running kernel's page table.
+        """
+        if not 0 <= valid_tokens <= min(len(req.token_ids), len(req.block_ids) * self.block_size):
+            raise ValueError("Publication exceeds tokens or allocated pages")
+        count = valid_tokens // self.block_size
+        lease = getattr(req, "_v2_lease", None)
+        if lease is None:
+            lease = req._v2_lease = _Lease(session=getattr(req, "_v2_session", ""))
+        start = lease.scheduled
+        if count <= start:
+            return
+        self._extend(req, lease, count)
+        lease.scheduled = count
+
+        def cancelled():
+            return req._v2_lease is not lease
+
+        def complete():
+            if cancelled():
+                return
+            parent = self._root
+            now = self._clock()
+            for i, tokens in enumerate(self._pieces(req, 0, count)):
+                node = parent.children.get(tokens)
+                page = req.block_ids[i]
+                if node is None:
+                    node = parent.children[tokens] = _Node(lease.keys[i], parent, tokens)
+                if not node.gpu:
+                    # A previously computed duplicate may have lost its old
+                    # canonical entry while waiting. The local copy is valid.
+                    if self._owner[page] is not None:
+                        raise RuntimeError("Physical KV page has two Radix owners")
+                    self._owner[page] = node
+                    node.gpu = page
+                    self._location(node, 1, True)
+                    self._changed(node)
+                if i >= start:
+                    node.used = now
+                    if lease.session:
+                        node.sessions.add(lease.session)
+                parent = node
+            lease.published = count
+
+        if event is None and start == lease.published:
+            complete()
+        else:
+            class Ordered:
+                def query(self):
+                    return ((event is None or event.query()) and
+                            (cancelled() or start == lease.published))
+
+            self._watch(Ordered(), req.block_ids[start:count], complete)
+
+    def trim(self, req, keep_pages=0, discard=False):
+        """Release a request suffix. In-flight pages stay fenced even on cancel."""
+        if not 0 <= keep_pages <= len(req.block_ids):
+            raise ValueError("Invalid retained prefix length")
+        lease = getattr(req, "_v2_lease", None)
+        if lease is not None and lease.scheduled > lease.published:
+            # ACK and completion may arrive together before the next poll.
+            self._complete_io()
+        pages = req.block_ids[keep_pages:]
+        del req.block_ids[keep_pages:]
+        if lease is not None:
+            if lease.waiting is not None:
+                pages.extend(lease.waiting)
+            req._v2_session = lease.session
+            # Invalidate any deferred publication before returning references.
+            req._v2_lease = None
+            if keep_pages:
+                count = min(keep_pages, lease.published)
+                req._v2_lease = _Lease(session=lease.session, keys=lease.keys[:keep_pages],
+                                       published=count, scheduled=count)
+            elif lease.session and not discard and lease.published:
+                self._sessions[lease.session].previous = tuple(lease.keys[:lease.published])
+        for page in reversed(pages):
+            self._pin(req, page, "release")
+            node = self._owner[page]
+            if discard and node in self._leaves[1]:
+                self._evict(node, 1, "preemption")
+            else:
+                self._unused(page)
+
+    def free_request(self, req, discard=False):
+        self.trim(req, discard=discard)
+
+    def stats(self):
+        return {
+            "kv_gpu_idle": len(self._idle[1]), "kv_cpu_idle": len(self._idle[2]),
+            "kv_gpu_available": self.available, "kv_host_free": self.host_free,
+            "kv_host_history": self._host.history, "kv_host_claimed": self._host.external,
+            "kv_host_peak": self._host.peak, "kv_page_bytes": self.page_bytes,
+            "kv_pending": self.pending, "kv_evicting": self.evicting,
+            "kv_refs": sum(self.ref_cnt), "kv_io": sum(self._io),
+            **{f"kv_{k}": self._totals[k] for k in (
+                "l1_hits", "l2_hits", "l1_evictions", "l2_evictions", "writeback_bytes",
+                "promotion_bytes", "host_saturated"
+            )},
+        }
