@@ -2,11 +2,14 @@
 
 当前可以在同一台双卡机器上启动 **1P1D 推理服务**。P 负责 Prefill 和 HTTP 入口，D 负责 Decode。两端各加载一份完整模型，通过 Unix socket 交换控制消息，通过 NCCL 传输 KV 页。
 
-**V2 开发目标**是在多轮会话中减少重复 Prefill、D 端显存预占和抢占引发的长停顿。使用 [FreeInference Agentic Trace](https://github.com/HarvardMadSys/freeinference_agentic_trace) 设计回放。多轮回放器、分层 KV 管理和后续策略仍在开发计划中。下方命令只用于部署和验证当前服务。
+**V2 支持固定合成历史的多轮回放、增量 KV 交接、分层缓存、抢占恢复和回访驱逐。** 采用 [FreeInference Agentic Trace](https://github.com/HarvardMadSys/freeinference_agentic_trace)。第 3、4 节用于检查原有 V1 路径，第 5 节启动 V2。SSD 只留接口，本轮为同机单对 P、D。
 
 | 需要了解的内容 | 入口 |
 | --- | --- |
 | V2 分阶段任务、对照组和指标计算方式 | [V2 开发计划表](docs/PD_V2_PLAN.md) |
+| 数据准备、基准入口与配对回放 | [多轮回放手册](docs/AGENTIC_REPLAY.md) |
+| 复现本次校准、四卡分组和正式实验 | [V2 实验规程](docs/V2_PROTOCOL.md) |
+| 基础框架参考与边界条件 | [实现调整记录](docs/V2_ADJUSTMENTS.md) |
 | 当前服务结构和请求调用链 | [项目结构](PROJECT_STRUCTURE.md) · [当前 PD 实现](docs/PD_DESIGN.md) |
 | 抢占保护和 Radix 子树选择 | [V2.2 设计](docs/PD_V2_2.md) |
 | 开发分支与 GitHub 同步 | [开发约定](AGENTS.md) |
@@ -64,7 +67,7 @@ Triton 首次运行需要 C 编译器和对应 Python 的开发头文件。使�
 
 ## 2. 准备模型
 
-下面用 Qwen2.5-1.5B 验证部署。已有本地模型时可跳过下载，后续命令中的路径要与本地目录一致。V2 的正式模型和上下文长度需结合轨迹覆盖率与显存容量确定。
+下面用 Qwen2.5-1.5B 验证部署。已有本地模型时可跳过下载，后续命令中的路径要与本地目录一致。
 
 ```bash
 cd ~/tinyserve
@@ -154,7 +157,29 @@ P 端可查看 `short`、`active_long`、`pending_kv_bytes` 和 `paused`。D 端
 
 正式对照采用同一批 FreeInference 会话。先固定轨迹版本和合成 token 映射，检查共享前缀与上下文覆盖率。用首轮请求做框架回归，完整会话用于 V2 各阶段对照。具体步骤和指标以 [V2 开发计划表](docs/PD_V2_PLAN.md) 为准。
 
-`bench_pd.py` 可发送独立请求并统计延迟，不能直接读取原始 Agentic Trace 或模拟轮间依赖。缺少多轮回放器时，单次服务验证结果只能说明部署情况。
+先停下此前的测试服务。下方命令会同时创建两个独立的 GPU Worker，监听回环地址。也可用第 4 节的双终端方式，把同样的策略参数交给 P。
+
+```bash
+source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0,1
+mkdir -p artifacts/lab
+python pd_server.py --model "$PWD/models/Qwen2.5-1.5B" \
+  --variant B0 --devices 0,1 --port 8000 --transport nccl --attention-backend triton \
+  --kv-page-copy triton --max-model-len 16384 --max-num-seqs 16 \
+  --max-batched-tokens 1024 --prefill-chunk-tokens 512 \
+  --experiment-reset 1 --trace artifacts/lab/events.jsonl
+```
+
+另开终端，激活同一环境，进入仓库根目录。以下检查会重置服务缓存、改变策略，勿和正式请求同时运行。
+
+```bash
+source .venv/bin/activate
+curl -fsS http://127.0.0.1:8000/health
+python tests/smoke_v2.py --trace artifacts/lab/events.jsonl --output artifacts/lab/smoke.json
+python tests/smoke_v2_recovery.py --trace artifacts/lab/events.jsonl --output artifacts/lab/recovery.json
+```
+
+之后按[多轮回放手册](docs/AGENTIC_REPLAY.md)准备数据。使用 `--variant A` 只保留 GPU 历史，`B0` 启用分层历史，`B` 加入压力暂存，`C1` 加入五秒停顿保护，`C` 再加入子树抢占，`D` 再加入回访评分。省略该选项时仍为 V1。独立运行服务时省略 `--experiment-reset 1`，只在专用实验机开放本地重置入口。
 
 ## 6. 常见问题
 

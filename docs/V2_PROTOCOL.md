@@ -1,0 +1,98 @@
+# V2.0–V2.3 双卡实验规程
+
+实验代码固定为 [bfa5282](https://github.com/Kuron1ko/tinyserve/tree/bfa5282e54a3053d547fc16106a85cef7248e8fe)。见[原始设计](核心设计.txt)、[实现调整](V2_ADJUSTMENTS.md)和[统计口径](PD_V2_PLAN.md)。每套服务为单机 1P1D，P、D 分别完整加载一份 Qwen2.5-1.5B。四卡时两套服务并行跑独立的实验组，同一组的对照、实验版本始终使用相同物理卡。没有启用多 P、多 D 调度。
+
+## 1. 准备和校准
+
+按[部署说明](../README.md)安装 cu124 环境、下载指定版本权重，按[回放手册](AGENTIC_REPLAY.md)第 1 节下载带清单的 FreeInference。下文所有命令都从仓库根目录开始，另开终端时重新激活环境。固定模型相对路径，便于跨服务核对请求体哈希。
+
+```bash
+source .venv/bin/activate
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1
+mkdir -p artifacts/lab
+python prepare_freeinference.py --source artifacts/freeinference \
+  --model models/Qwen2.5-1.5B --max-model-len 16384 --max-turns 16 \
+  --max-output-tokens 1024 --min-turns 2 --per-split 300 --seed 0 \
+  --output-dir artifacts/frozen
+python scripts/v2_cohorts.py artifacts/frozen
+```
+
+- 整个发布版本共 12,002 个根、1,222,199 步。有效多轮完整根在 8,192、16,384、32,768 token 限制下分别为 168、557、1,623 个。选择 16,384 兼顾单请求可用页数和高并发测量。再限制总步数与单步输出后剩 318 个根，占全部根约 2.65%。校准和评测分别保留 64 根 486 步、254 根 2,062 步。
+- 主回放只从每组中选总等待不超过 11 秒、总输出不超过 800 token 的完整会话。按总输出计数排序并以根 ID 破同分，划分 12 个等频区间取各区间中点。此范围偏向较短、等待较少的会话。校准 12 根 64 步，评测 12 根 57 步，后者共输入 333,928、输出 4,629 token。真实生成不拼入后续输入。主回放没有子代理分支，不能据此评价子代理并行。
+- 另取原速组。在完整评测根中筛选总等待少于 25 秒的会话，取同周开始时间最接近的一对，间隔 252 ms，共 5 步。保留全部等待与依赖。五次原速回放只反映同一对会话的运行波动。还在校准集选一条含历史改写、总等待最短的完整会话做功能对照。
+- 筛选和回放可使用离线长度，在线打分不读取未来轨迹。真实回访分母只按连续完整页计算。分组边界取 486 条校准输入中位数 5,172 token，和调度器的 512 token 分块独立。
+
+运行下列命令前先完成 README 第 5 节的功能检查。用预热后的 B0 服务校准，确保已启用重置和独立事件日志，运行期间不要另发业务请求。
+
+```bash
+cat > artifacts/calibration.json <<'JSON'
+{
+  "model": "models/Qwen2.5-1.5B",
+  "url": "http://127.0.0.1:8000",
+  "workload_file": "artifacts/frozen/calibration.jsonl",
+  "roots_file": "artifacts/frozen/calibration.roots",
+  "suites": [{"name":"slo","variants":["B0"],"rate":0.35,"seeds":[0],
+              "write_slo":"artifacts/lab/thresholds.json"}]
+}
+JSON
+python scripts/run_v2_matrix.py --config artifacts/calibration.json \
+  --root artifacts/calibration --trace artifacts/lab/events.jsonl
+python scripts/v2_plans.py
+```
+
+本次用短输入 56 条和长输入 8 条的 TTFT P95 确定相对门槛，分别约 170.16、196.47 ms。请求内最长相邻间隔的门槛为 51.04 ms。全部版本使用同一份未取整的阈值，重跑校准会得到新的参照。以上门槛仅用于该实验，长组样本少，不能推为业务 SLO。
+
+校准负载 0.35、1.5、6、30 根/秒下，B0 分别完成 103.88、155.53、166.88、164.84 输出 token/s。按这四次试跑，选 0.35 低压、1.5 接近本批次吞吐平台、30 集中突发。每档只有 12 个根，不能把瞬时突发当作可持续容量。6 根/秒下另在 P/D 各 192/96 页和每端 CPU 192 页的同一对设备上扫描压力因子。单次结果只用于选参数。
+
+| a | CPU 暂存比例 | GPU 预占 GiB·s/请求 | P99 TTFT 毫秒 |
+|---:|---:|---:|---:|
+| 1.2 | 39.06% | 0.0098 | 4,282 |
+| 1.5 | 45.31% | 0.0099 | 4,361 |
+| 2.5 | 50.00% | 0.0118 | 4,334 |
+| 4.0 | 56.25% | 0.0104 | 4,484 |
+
+1.2 在以上扫描中预占最低、暂存较少，正式实验保留该值。另在另一对设备试过 1.0，因卡对不同单独留档。保持 G=256、λ=1、单个保护位、严格超过 5 秒才保护、ε=1 秒。错误驱逐观察窗固定为 5 秒，覆盖校准组常见短回访，将右端不足 5 秒的驱逐剔除。
+
+## 2. 正式运行
+
+停止校准服务，保证 8000 和 8001 端口可用。复现本次四卡实验时开三个终端。每个终端先进入项目并执行 `source .venv/bin/activate`。所有版本使用 16 条批上限、1,024 token 前向预算、512 token 分块、256 token 页、Triton 注意力和页拷贝、NCCL 数据通道，控制消息使用本机进程队列。超时为 120 秒。虚拟页上限不改变 GPU 预分配张量的大小。
+
+终端一持续采样，两个实验终端结束后按 Ctrl+C 停止。
+
+```bash
+python scripts/v2_resources.py --output artifacts/lab/gpu.jsonl --devices 0,1,2,3 --interval .5
+```
+
+终端二使用卡 0、1。脚本每个 V1 种子重新启动服务，V2 每轮重新初始化策略、引用和历史。服务启动后先用 1,024 和 513 token 两条独立输入预热。每个实验都等待服务排空才归档。
+
+```bash
+python scripts/v2_series.py --config artifacts/plans/v1.json --root artifacts/lab/v1 --devices 0,1
+python scripts/v2_series.py --config artifacts/plans/main.json --root artifacts/lab/main --devices 0,1
+```
+
+终端三并行使用卡 2、3。两卡机器可在终端二完成后串行运行此组，将设备参数和所有资源采集命令中的卡号改成 0、1。
+
+```bash
+python scripts/v2_series.py --config artifacts/plans/limited.json --root artifacts/lab/limited --devices 2,3
+```
+
+- `v1` 单独运行 5 轮。主组含 A 的 5 轮首步回归、原速组及三档压力，合计 125 轮。容量组另 120 轮。每个种子比较 A、B0、B、C1、C、D，顺序循环平移。首步仅比较 V1 和 A。固定种子 0–4，保留全部成功和失败的请求。若中途退出，检查日志后在相同命令后加 `--resume`。不可改写本轮输入或配置，失败尝试保留。
+- 容量组统一使用 30 根/秒。先跑同卡对的完整物理池对照，再把 P/D 的可用 GPU 页从各 1,024 页限制为 192/96。之后以这个 GPU 条件为基线，分别单独将 CPU 页从每端 192 降至 72，或将解码余量从 256 token 降为 0。扩页保底始终为 2 页。
+- 每个条件逐请求比对 ID、输入哈希、目标输出和计划哈希。端到端时长包括所有依赖、等待和排空。跨轮输入固定，批次相关的 BF16 输出哈希差异另报。版本对的时延只在各自成功请求上统计，成功集合不同再核对共同成功部分。没有抢占时不评价抢占缓解效果。
+
+## 3. 汇总
+
+```bash
+for run in v1 main limited; do
+  cards=0,1
+  if [ "$run" = limited ]; then cards=2,3; fi
+  python scripts/v2_resources.py --input artifacts/lab/gpu.jsonl \
+    --summarize "artifacts/lab/$run" --devices "$cards"
+done
+python scripts/report_v2.py --root artifacts/lab/main --v1-root artifacts/lab/v1 \
+  --window-s 5 --output artifacts/lab/main/report.md
+python scripts/report_v2.py --root artifacts/lab/limited --window-s 5 \
+  --output artifacts/lab/limited/report.md
+```
+
+按种子先做配对差，再报中位数和范围。链接的代码版本、配置生成器和回放哈希用于复核。逐 token 时刻、设备采样、请求记录、日志以及自动生成的明细表只保存在本地实验目录。

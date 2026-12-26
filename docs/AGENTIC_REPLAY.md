@@ -11,10 +11,13 @@
 ```bash
 source .venv/bin/activate
 MODEL="$PWD/models/Qwen2.5-1.5B"
-REVISION=f65ece8f88f53e3d4e86766b565b8bc3f79344b1
-hf download harvardMadsys/freeinference_agentic_trace \
-  --repo-type dataset --revision "$REVISION" --local-dir artifacts/freeinference \
-  --include 'release/*/traces/*.jsonl.zst' 'release/*/manifest.json'
+python - <<'PY'
+from huggingface_hub import snapshot_download
+snapshot_download("harvardMadsys/freeinference_agentic_trace", repo_type="dataset",
+                  revision="f65ece8f88f53e3d4e86766b565b8bc3f79344b1",
+                  local_dir="artifacts/freeinference",
+                  allow_patterns=["release/*/traces/*.jsonl.zst", "release/*/manifest.json"])
+PY
 ```
 
 脚本会核对每个日期解压后的 SHA-256、字节数、行数，以及发布格式、周标识、分词器和块长。`--source` 也可指向单个日期文件，但需保留对应周的 `manifest.json` 和目录层级。按日或按周下载时，覆盖率分母仅包含实际读取的文件，具体范围见 `coverage.json` 的 `sources`。
