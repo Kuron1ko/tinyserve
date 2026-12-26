@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -90,6 +91,26 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(m["common.itl_ms.p99"]["delta"]["median"])
         self.assertAlmostEqual(m["success_rate"]["delta"]["median"], -100/3)
         self.assertIn("未触发子树联合抢占", markdown(report))
+
+    def test_grouped_csv_uses_per_seed_changes_and_valid_denominators(self):
+        matrix(self.root, ["B0", "B"], [0, 1])
+        for seed, before in enumerate((0, 10)):
+            attempt(self.root, "B0", seed=seed, ttft=before)
+            attempt(self.root, "B", seed=seed, ttft=5, output="changed")
+        output = self.root / "report.md"
+        main(["--root", str(self.root), "--output", str(output)])
+        with output.with_suffix(".groups.csv").open(encoding="utf-8-sig", newline="") as f:
+            groups = {row["group"]: row for row in csv.DictReader(f) if row["metric"] == "ttft_ms.p99"}
+        self.assertEqual(set(groups), {"all", "short", "long", "first", "continuation"})
+        self.assertEqual(groups["short"]["delta_n"], "2")
+        self.assertEqual(float(groups["first"]["delta_median"]), 0)
+        self.assertEqual(groups["all"]["improvement_pct_n"], "1")
+        self.assertEqual(float(groups["all"]["improvement_pct_median"]), 50)
+        self.assertEqual(groups["long"]["delta_n"], "0")
+        self.assertEqual(groups["continuation"]["candidate_median"], "")
+        md = output.read_text(encoding="utf-8")
+        self.assertIn("B0 → B 的共同成功请求中有 6 次输出哈希不同（共 6 次配对）", md)
+        self.assertIn("| 2/2 | 1/2 |", md)
 
     def test_single_and_missing_seeds_are_never_paired(self):
         matrix(self.root, ["B", "C1"], [0, 1])

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -30,12 +31,21 @@ COMMON = (
     Metric("actual_arrival_rps", "实际到达（请求/秒）"),
     Metric("success_rate", "请求成功率", "rate"),
     Metric("session_success_rate", "会话成功率", "rate"),
+    Metric("slo_rate", "达标率", "rate"),
     Metric("goodput_rps", "达标吞吐（请求/秒）", "higher"),
+    Metric("completion_rps", "完成吞吐（请求/秒）", "higher"),
+    Metric("output_tokens_per_s", "成功请求输出（token/秒）", "higher"),
     Metric("ttft_ms.samples", "TTFT 样本数"),
     Metric("ttft_ms.p50", "TTFT P50（ms）", "lower"),
     Metric("ttft_ms.p95", "TTFT P95（ms）", "lower"),
     Metric("ttft_ms.p99", "TTFT P99（ms）", "lower"),
-    Metric("itl_ms.samples", "ITL 样本数"), Metric("itl_ms.p99", "ITL P99（ms）", "lower"),
+    Metric("itl_ms.samples", "ITL 样本数"),
+    Metric("itl_ms.p50", "ITL P50（ms）", "lower"),
+    Metric("itl_ms.p95", "ITL P95（ms）", "lower"),
+    Metric("itl_ms.p99", "ITL P99（ms）", "lower"),
+    Metric("max_gap_ms.samples", "多 token 成功请求数"),
+    Metric("max_gap_ms.p99", "每请求最大间隔 P99（ms）", "lower"),
+    Metric("first_to_second_token_ms.p99", "首至第二 token 间隔 P99（ms）", "lower"),
 )
 STAGES = {
     "2.0": (
@@ -43,11 +53,15 @@ STAGES = {
         Metric("v2_0.cpu_conditional_hit_rate", "GPU 未命中后的 CPU 命中率", "rate"),
         Metric("v2_0.history_recomputed_tokens", "历史前缀重算 token", "lower"),
         Metric("v2_0.transfers.P->D.mib_per_request", "跨卡传输（MiB/请求）", "lower"),
+        Metric("v2_0.transfers.L1->L2.mib_per_request", "GPU 至 CPU 总传输（MiB/请求）", "lower"),
+        Metric("v2_0.transfers.L2->L1.mib_per_request", "CPU 至 GPU 总传输（MiB/请求）", "lower"),
     ),
     "2.1": (
         Metric("v2_1.stage_fraction", "CPU 暂存比例", "rate"),
         Metric("v2_1.occupancy_gib_s_per_request", "GPU 预占（GiB·s/请求）", "lower"),
         Metric("v2_1.effective_batch.mean", "有效 Decode 批大小"),
+        Metric("v2_1.stage_peak_pages", "CPU 暂存峰值（页）"),
+        Metric("v2_1.stage_bytes", "暂存双向复制（字节/轮）", "lower"),
         Metric("v2_1.waits.wait_expand_to_expanded_ms.n", "扩页成功次数"),
         Metric("v2_1.pauses_per_1000_decode_steps", "抢占（次/千步）", "lower"),
     ),
@@ -71,6 +85,8 @@ STAGES = {
     "2.3": (
         Metric("v2_3.reusable_tokens", "续轮可复用 token"),
         Metric("v2_3.hit_rate", "回访命中率", "rate"),
+        Metric("v2_3.l1_hit_rate", "回访 L1 命中率", "rate"),
+        Metric("v2_3.recomputed_tokens", "续轮历史重算 token", "lower"),
         Metric("v2_3.layers.L1.observed", "L1 完整窗口驱逐数"),
         Metric("v2_3.layers.L1.wrong_eviction_rate", "L1 错误驱逐率", "rate"),
         Metric("v2_3.layers.L2.observed", "L2 完整窗口驱逐数"),
@@ -263,7 +279,9 @@ def _notes(group):
             out.append(f"{variant} 未触发{'、'.join(absent)}")
     mismatches = sum(len(match["output_mismatches"]) for match in group["paired"].values())
     if mismatches:
-        out.append(f"共同成功请求中有 {mismatches} 次输出哈希不同，需复核结果一致性")
+        total = sum(match["common_successes"] for match in group["paired"].values())
+        out.append(f"{group['baseline']} → {group['candidate']} 的共同成功请求中有 "
+                   f"{mismatches} 次输出哈希不同（共 {total} 次配对），需复核结果一致性")
     return out
 
 
@@ -272,7 +290,8 @@ def markdown(report):
         "# TinyServe V2 配对实验", "",
         "每个版本取每个种子最后一次完整回放。正常发出后失败的请求计入失败数。"
         "跨种子报告中位数，方括号给出最小值和最大值。每个种子先计算新版减对照的差值，比例差按百分点表示。"
-        "耗时与成本的相对改善按降幅计算，吞吐按增幅计算。对照为零时只报告绝对差值。",
+        "耗时与成本的相对改善按降幅计算，吞吐按增幅计算。对照为零时只报告绝对差值。"
+        "最后两列分别标明绝对差和相对改善的有效种子数。单组只列新版有效种子数。",
         "",
         f"历史页驱逐的观察窗口为 {report['window_s']:g} 秒。N/A 表示缺少观测、分母为零或没有固定达标阈值。"
         "同一输入计划的重复回放不能视为独立会话样本。", "",
@@ -285,8 +304,8 @@ def markdown(report):
             continue
         notes = []
         text.extend([
-            "| 版本 | 指标 | 对照中位数 | 新版中位数 | 配对差值及范围 | 相对改善及范围 | 有效种子 |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            "| 版本 | 指标 | 对照中位数 | 新版中位数 | 配对差值及范围 | 相对改善及范围 | 差值种子 | 相对种子 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for group in suite["comparisons"]:
             a, b = group["baseline"], group["candidate"]
@@ -300,8 +319,10 @@ def markdown(report):
                 gain = (_cell(m["improvement_pct"], unit="%", spread=True)
                         if a and m["kind"] in ("higher", "lower") else "—")
                 samples = m["delta" if a else "candidate"]["n"]
+                relative = (f"{m['improvement_pct']['n']}/{len(group['seeds'])}"
+                            if a and m["kind"] in ("higher", "lower") else "—")
                 text.append(f"| {label} | {m['label']} | {before} | {after} | {delta} | {gain} | "
-                            f"{samples}/{len(group['seeds'])} |")
+                            f"{samples}/{len(group['seeds'])} | {relative} |")
             for note in _notes(group):
                 if note not in notes:
                     notes.append(note)
@@ -314,6 +335,31 @@ def markdown(report):
         for path, reason in report["skipped"].items():
             text.append(f"- `{path}` 的记录为 `{reason}`")
     return "\n".join(text) + "\n"
+
+
+def write_groups(path, report):
+    """Keep the full paired distributions filterable without expanding the Markdown tables."""
+    columns = ("baseline", "candidate", "delta", "improvement_pct")
+    fields = ("n", "median", "min", "max")
+    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["suite", "before", "after", "seeds", "group", "metric", "delta_unit",
+                         *(f"{col}_{field}" for col in columns for field in fields)])
+        for name, suite in report["suites"].items():
+            for pair in suite["comparisons"]:
+                a, b = pair["baseline"], pair["candidate"]
+                seeds = pair["seeds"]
+                runs = [suite["runs"][s] for s in seeds]
+                for group in ("all", "short", "long", "first", "continuation"):
+                    for metric in COMMON:
+                        if group != "all" and metric.key == "session_success_rate":
+                            continue
+                        key = metric.key if group == "all" else f"groups.{group}.{metric.key}"
+                        values = [(_value(r[a], key) if a else None, _value(r[b], key)) for r in runs]
+                        stats = _aggregate(metric, values)
+                        writer.writerow([name, a, b, len(seeds), group, metric.key,
+                                         "percentage_points" if metric.kind == "rate" else "native",
+                                         *(stats[col][field] for col in columns for field in fields)])
 
 
 def _write_json(path, data):
@@ -333,7 +379,9 @@ def main(argv=None):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     _write_json(args.output.with_suffix(".json"), report)
     args.output.write_text(markdown(report), encoding="utf-8")
-    print(f"Wrote {args.output} and {args.output.with_suffix('.json')}")
+    groups = args.output.with_suffix(".groups.csv")
+    write_groups(groups, report)
+    print(f"Wrote {args.output}, {args.output.with_suffix('.json')} and {groups}")
 
 
 if __name__ == "__main__":
