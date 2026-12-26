@@ -1,0 +1,137 @@
+"""Independent end-to-end checks over a completed V1 or V2 matrix, without CUDA."""
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+
+def records(path):
+    with path.open("rb") as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def audit_round(folder):
+    rows = list(records(folder/"results.jsonl"))
+    report = read(folder/"results.summary.json")
+    name = read(folder/"run.json")["variant"]
+    summary = Counter(requests=len(rows), succeeded=sum(r["ok"] for r in rows),
+                      failed=sum(not r["ok"] for r in rows))
+    errors = []
+    by_id = {r["client_id"]: r for r in rows}
+    if len(by_id) != len(rows) or not report["plan_complete"]:
+        errors.append("Replay incomplete or repeated")
+    if any(summary[key] != report[key] for key in ("requests", "succeeded", "failed")):
+        errors.append("Client totals disagree")
+    for r in rows:
+        dependency_ends = [by_id[k]["completion_s"] for k in r["depends_on"]]
+        if any(r["actual_send_s"] + 1e-5 < end for end in dependency_ends):
+            errors.append(f"Dependency violation {r['client_id']}")
+    states = read(folder/"after_metrics.json")
+    if states["inflight_requests"]:
+        errors.append("Active streams after drain")
+    for role, worker in states["workers"].items():
+        if worker["requests"]:
+            errors.append(f"Live requests after drain at {role}")
+        cache = worker.get("cache", {})
+        if any(cache.get(k, 0) for k in ("kv_refs", "kv_host_claimed")):
+            errors.append(f"Unreleased leases at {role}")
+        if cache.get("kv_io", 0) or cache.get("kv_pending", 0):
+            summary["worker_samples_with_background_io"] += 1
+    if name == "V1":
+        return summary, errors
+
+    outputs, sent, received = defaultdict(list), defaultdict(list), defaultdict(list)
+    references, reservations, ids, commits = {}, {}, {}, Counter()
+    for e in records(folder/"events.jsonl"):
+        kind, rid, role = e["kind"], e.get("rid"), e.get("role")
+        if kind == "request":
+            ids[e["client_id"]] = rid
+        elif kind == "cache_ref":
+            key = role, e["page"], e["version"]
+            count = references.get(key, 0) + (-1 if e["action"] == "release" else 1)
+            if count < 0 or count != e["refs"]:
+                errors.append(f"Inconsistent page ownership {key}")
+            references[key] = count
+        elif kind == "reserve_decision":
+            reservations[rid] = e
+        elif kind == "transfer":
+            sent[rid].append((e["chunk_seq"], e["bytes"]))
+        elif kind == "state" and role == "D":
+            if e["state"] == "received_chunk":
+                received[rid].append((e["chunk_seq"], e["received_tokens"]))
+            if e["state"] == "commit":
+                commits[rid] += 1
+        elif kind == "token":
+            if len(outputs[rid]) != e["index"]:
+                errors.append(f"Non-monotonic output index {rid}")
+            outputs[rid].append(e["token_id"])
+        elif kind == "fatal":
+            errors.append("Fatal worker error")
+    if any(references.values()):
+        errors.append("Trace ends with live page references")
+    for row in rows:
+        if not row["ok"]:
+            continue
+        rid = row["request_id"]
+        if (ids.get(row["client_id"]) != rid or commits[rid] != 1 or rid not in reservations):
+            errors.append(f"Request mapping / grant / commit mismatch {rid}")
+            continue
+        result = outputs[rid]
+        digest = hashlib.sha256(struct.pack(f"<{len(result)}I", *result)).hexdigest()
+        if (len(result) != row["requested_output_tokens"] or digest != row["output_sha256"]
+                or len(row["token_times_s"]) != len(result)):
+            errors.append(f"Client/server output disagreement {rid}")
+        summary["verified_tokens"] += len(result)
+        grant = reservations[rid]
+        missing = row["prompt_tokens"] - grant["matched"]
+        expected = ((missing + 255)//256)*grant["page_bytes"]
+        packet = sent[rid]
+        # Rebuild traffic has its own wire ID. Only check the original grant.
+        chunks = received[rid][:len(packet)]
+        seq = list(range(len(packet)))
+        if (missing < 0 or grant["matched"] % 256 or sum(b for _, b in packet) != expected
+                or [i for i, _ in packet] != seq or [i for i, _ in chunks] != seq
+                or (missing and (not chunks or chunks[-1][1] != row["prompt_tokens"]))):
+            errors.append(f"Missing or duplicate KV bytes {rid}")
+        summary["wire_bytes"] += expected
+        summary["avoided_bytes"] += grant["matched"]//256*grant["page_bytes"]
+        summary["verified_grants"] += 1
+    return summary, errors
+
+
+def audit(root):
+    findings, counts = {}, Counter()
+    checked_plans = {}
+    for path in sorted(root.glob("*/s*/*/attempt_*/run.json")):
+        state = read(path)
+        if state["status"] != "ok":
+            counts["other_attempts"] += 1
+            continue
+        folder = path.parent
+        metrics, errors = audit_round(folder)
+        counts["rounds"] += 1
+        counts.update(metrics)
+        key = state["suite"], state["seed"]
+        if checked_plans.setdefault(key, state["plan_sha256"]) != state["plan_sha256"]:
+            errors.append("Arrival plans differ across variants")
+        if errors:
+            findings[str(folder.relative_to(root))] = errors
+    return {"counts": dict(counts), "findings": findings}
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("root", type=Path)
+    args = cli.parse_args()
+    results = audit(args.root)
+    (args.root/"audit.json").write_text(json.dumps(results, indent=2)+"\n")
+    print(results["counts"], "rounds_with_findings", len(results["findings"]))
+    if results["findings"] or not results["counts"].get("rounds"):
+        raise SystemExit(1)

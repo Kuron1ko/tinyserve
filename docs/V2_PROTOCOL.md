@@ -88,6 +88,7 @@ for run in v1 main limited; do
   if [ "$run" = limited ]; then cards=2,3; fi
   python scripts/v2_resources.py --input artifacts/lab/gpu.jsonl \
     --summarize "artifacts/lab/$run" --devices "$cards"
+  python scripts/audit_v2_runs.py "artifacts/lab/$run"
 done
 python scripts/report_v2.py --root artifacts/lab/main --v1-root artifacts/lab/v1 \
   --window-s 5 --output artifacts/lab/main/report.md
@@ -96,3 +97,5 @@ python scripts/report_v2.py --root artifacts/lab/limited --window-s 5 \
 ```
 
 按种子先做配对差，再报中位数和范围。链接的代码版本、配置生成器和回放哈希用于复核。逐 token 时刻、设备采样、请求记录、日志以及自动生成的明细表只保存在本地实验目录。
+
+离线复核脚本在服务版本冻结后添加，用当前分支运行。它独立检查请求依赖、每个成功请求的原始传输量及序号、唯一 commit、输出长度与逐 token 哈希、引用计数和排空后的资源。重建流量独立计量。V1 缺少 V2 事件，只检查工作量、依赖与排空，另在配对报告中按输出哈希做回归核对。
