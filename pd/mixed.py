@@ -43,6 +43,7 @@ class MixedRuntime:
                       "model": e.cfg.model, "block_size": e.cfg.block_size,
                       "max_model_len": e.cfg.max_model_len,
                       "attention_backend": e.cfg.attention_backend,
+                      **e.runner.decode_metrics(),
                       "free_kv_blocks": e.kv.num_free,
                       "total_kv_blocks": len(e.kv.ref_cnt) - 1,
                       "running": len(e.scheduler.running), "waiting": len(e.scheduler.waiting),

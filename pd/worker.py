@@ -1,17 +1,22 @@
-"""Separate P/D processes; all request/KV state mutations stay on engine threads."""
+"""Separate P/D processes; controllers own request/page state, D forwards run separately."""
 import queue
 import threading
 import time
 import traceback
 from collections import deque
 from datetime import timedelta
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
 from serve import Config, Engine, Request, SamplingParams, ScheduledRequest
 from .policy import Backpressure, DecodeMemoryPolicy, PrefillJob, PrefillPolicy
+from .prefill_cost import PrefillCostModel
+from .config import COST_POLICIES
 from .transport import TensorChannel, unpack_pages
+from .profiling import ForwardProfiler
+from .decode import DecodeExecutor, IncomingRelay, WakeQueue
 
 
 def drain(q, limit=256):
@@ -28,7 +33,7 @@ def make_engine(cfg, role):
                          max_num_seqs=cfg.max_num_seqs,
                          max_num_batched_tokens=cfg.max_batched_tokens,
                          gpu_memory_utilization=cfg.gpu_memory_utilization,
-                         enable_prefix_caching=role == "P", use_cuda_graphs=False))
+                         enable_prefix_caching=role == "P", use_cuda_graphs=role == "D" and cfg.decode_execution == "graph"))
 
 
 class Worker:
@@ -39,16 +44,31 @@ class Worker:
         torch.cuda.set_device(self.device)
         self.engine = make_engine(cfg, self.role)
         self.caches = [layer.self_attn.kv_cache for layer in self.engine.runner.model.layers]
+        self.page_copier = None
+        if cfg.kv_page_copy == "triton":
+            from .page_copy import LayerPageCopier
+            self.page_copier = LayerPageCopier(self.caches)
+            # Compile on still-empty pages before the IPC worker declares readiness.
+            for pages in ([0], [0, 1]):
+                payload = self.page_copier.pack(pages)
+                if rank == 1:
+                    self.page_copier.unpack(pages, payload)
+            torch.cuda.synchronize(self.device)
         self.geometry = [len(self.caches), 2, cfg.block_size,
                          self.engine.runner.Hkv, self.engine.runner.D]
         self.page_bytes = self.caches[0][:, 0].numel() * 2 * len(self.caches)
         self.commands, self.outgoing, self.incoming, self.results = commands, outgoing, incoming, results
         # Bound received GPU staging tensors even if decoding is slower than
         # communication; queued metadata does not own an additional KV tensor.
-        self.completed = queue.Queue(maxsize=2)
-        self.channel = TensorChannel(rank, self.device, cfg.transport, outgoing, self.completed)
+        self.wakeup = threading.Event() if rank == 1 else None
+        self.completed = WakeQueue(self.wakeup, maxsize=2) if rank == 1 else queue.Queue(maxsize=cfg.p_send_done_queue_size)
+        self.channel = TensorChannel(rank, self.device, cfg.transport, outgoing, self.completed,
+                                     page_copier=self.page_copier,
+                                     diagnostics=bool(cfg.profile_dir),
+                                     trace_send_done=self.event if rank == 0 and cfg.profile_dir else None)
         self.jobs = {}
         self.last_metrics = 0
+        self.profile = ForwardProfiler(cfg, self.role, self.device) if cfg.profile_dir and rank == 0 else None
 
     def event(self, kind, rid=None, **fields):
         self.results.put({"kind": kind, "role": self.role, "rid": rid,
@@ -68,15 +88,36 @@ class Worker:
             self.last_metrics = now
             self.event("metrics", free_kv_blocks=self.engine.kv.num_free,
                        total_kv_blocks=len(self.engine.kv.ref_cnt) - 1,
-                       requests=len(self.jobs), **fields)
+                       requests=len(self.jobs), attention_backend=self.engine.cfg.attention_backend,
+                       kv_page_copy=self.cfg.kv_page_copy, **self.engine.runner.decode_metrics(), **fields)
+
+    def close(self):
+        try:
+            if self.profile:
+                self.profile.close()
+        finally:
+            self.channel.close()
 
 
 class PrefillWorker(Worker):
     def __init__(self, *args):
         super().__init__(*args)
         c = self.cfg
+        cost_model = None
+        if c.prefill_policy in COST_POLICIES:
+            cost_model = PrefillCostModel.load(c.prefill_cost_model)
+            scope = {"model_name": Path(c.model).name, "gpu_name": torch.cuda.get_device_name(self.device),
+                     "attention_backend": c.attention_backend, "max_batched_tokens": c.max_batched_tokens,
+                     "block_size": c.block_size, "prefill_chunk_tokens": c.prefill_chunk_tokens}
+            for key, actual in scope.items():
+                if actual != cost_model.scope.get(key):
+                    raise ValueError(f"Prefill calibration mismatch for {key}: expected "
+                                     f"{cost_model.scope.get(key)!r}, running {actual!r}")
         self.scheduler = PrefillPolicy(c.prefill_chunk_tokens, c.max_batched_tokens,
-                                      c.block_size, c.long_active_limit, c.max_num_seqs)
+                                      c.block_size, c.long_active_limit, c.max_num_seqs,
+                                      long_compute_chunk_tokens=c.long_compute_chunk_tokens,
+                                      policy=c.prefill_policy, cost_model=cost_model,
+                                      cost_max_extra_ms=c.prefill_cost_max_extra_ms)
         self.pressure = Backpressure(c.pending_kv_bytes, c.resume_kv_bytes)
         self.waiting = deque()
 
@@ -114,6 +155,15 @@ class PrefillWorker(Worker):
                 committed=False)
             self.scheduler.add(PrefillJob(req.request_id, req.prompt_len, req.num_computed_tokens))
             self.state(req.request_id, "prefilling", cached_tokens=req.num_cached_tokens)
+            if self.cfg.reserve_timing == "admission":
+                self.request_reservation(self.jobs[req.request_id])
+
+    def request_reservation(self, job):
+        req = job["req"]
+        self.outgoing.put({**job["message"], "kind": "reserve",
+                           "cached_tokens": req.num_cached_tokens})
+        job["reserve_sent"] = True
+        self.state(req.request_id, "wait_reserve")
 
     def enqueue_ready(self, job, ready_event):
         req, c = job["req"], self.cfg
@@ -132,14 +182,14 @@ class PrefillWorker(Worker):
             task = dict(meta=meta, page_ids=list(pages), caches=self.caches,
                         ready_event=ready_event, cancelled=job["cancelled"])
             job["ready_chunks"].append(task)
+            if self.profile:
+                self.event("kv_ready", req.request_id, chunk_seq=seq, start=start,
+                           valid_tokens=stop-start)
             job["unacked"][seq] = list(pages)
             job["seq"] += 1
             job["next_token"] = stop
         if not job["reserve_sent"]:
-            self.outgoing.put({**job["message"], "kind": "reserve",
-                               "cached_tokens": req.num_cached_tokens})
-            job["reserve_sent"] = True
-            self.state(req.request_id, "wait_reserve")
+            self.request_reservation(job)
         self.flush(job)
 
     def flush(self, job):
@@ -160,6 +210,8 @@ class PrefillWorker(Worker):
         self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
         running = True
         while running:
+            if self.profile:
+                self.profile.poll()
             for m in drain(self.commands):
                 if m["kind"] == "stop":
                     running = False
@@ -169,6 +221,8 @@ class PrefillWorker(Worker):
                     self.event("error", m["rid"], error="prefill_queue_full")
                 else:
                     self.waiting.append(m)
+                    if self.profile:
+                        self.state(m["rid"], "queued_prefill")
             for m in drain(self.incoming):
                 job = self.jobs.get(m.get("rid"))
                 if not job:
@@ -190,7 +244,8 @@ class PrefillWorker(Worker):
                 if job:
                     job["pending_sends"] -= 1
                     self.event("transfer", m["rid"], chunk_seq=m["seq"],
-                               seconds=m.get("seconds", 0), bytes=m.get("bytes", 0))
+                               seconds=m.get("seconds", 0), bytes=m.get("bytes", 0),
+                               timing=m.get("timing"))
             now = time.monotonic()
             for rid, job in list(self.jobs.items()):
                 if now >= job["message"]["deadline"] and not job["cancelled"].is_set():
@@ -207,15 +262,21 @@ class PrefillWorker(Worker):
             paused = self.pressure.update(pending_bytes)
             self.metrics(short=len(self.scheduler.short), active_long=len(self.scheduler.active),
                          waiting_long=len(self.scheduler.waiting), waiting_admission=len(self.waiting),
-                         pending_kv_bytes=pending_bytes, paused=paused)
+                         prefill_policy=self.cfg.prefill_policy, fifo_queued=len(self.scheduler.fifo),
+                         pending_kv_bytes=pending_bytes, paused=paused,
+                         **self.scheduler.policy_metrics())
             if not running:
                 break
             if paused:
+                if self.profile:
+                    self.profile.mark_idle()
                 time.sleep(.001)
                 continue
             self.admit()
             plan = self.scheduler.schedule(lambda rid, n: self.engine.kv.allocate(self.jobs[rid]["req"], n))
             if not plan:
+                if self.profile:
+                    self.profile.mark_idle()
                 time.sleep(.001)
                 continue
             batch = []
@@ -223,14 +284,23 @@ class PrefillWorker(Worker):
                 req = self.jobs[item.request_id]["req"]
                 batch.append(ScheduledRequest(req, item.start, item.count))
                 req.num_computed_tokens = item.start + item.count
-            tokens, _ = self.engine.runner.run(batch)
+            if self.profile:
+                tokens, _ = self.profile.run(self.engine.runner, batch, {
+                    "short": len(self.scheduler.short), "active_long": len(self.scheduler.active),
+                    "waiting_long": len(self.scheduler.waiting), "waiting_admission": len(self.waiting),
+                    "prefill_policy": self.cfg.prefill_policy, "fifo_queued": len(self.scheduler.fifo),
+                    "pending_kv_bytes": pending_bytes, "free_kv_blocks": self.engine.kv.num_free,
+                    **self.scheduler.policy_metrics()})
+            else:
+                tokens, _ = self.engine.runner.run(batch)
             ready = torch.cuda.Event()
             ready.record()
-            for item, token in zip(plan, tokens):
+            samples = iter(tokens)
+            for item in plan:
                 job = self.jobs[item.request_id]
                 self.event("prefill_step", item.request_id, start=item.start, tokens=item.count)
                 if job["req"].num_computed_tokens == job["req"].prompt_len:
-                    job["final"] = token
+                    job["final"] = next(samples)
                 self.enqueue_ready(job, ready)
 
 
@@ -241,10 +311,39 @@ class DecodeWorker(Worker):
         self.memory = DecodeMemoryPolicy(self.engine.kv.num_free, c.efloor_blocks, c.block_size,
                                         c.expand_priority_ms / 1000, c.expand_timeout_ms / 1000)
         self.decoding = []
+        self.inflight = []
+        self.decode_result = None
+        self.imports = deque()
+        # Engine warmup initializes model/KV on the original stream. Publish
+        # these allocations once before either independent stream uses them.
+        torch.cuda.current_stream().synchronize()
+        self.import_stream = torch.cuda.Stream(device=self.device)
+        # Kineto's CUDA client is registered on the process main thread. Keep
+        # forward/profiler there and put the responsive controller on its own
+        # thread; it remains the sole owner of request/page state.
+        self.executor = DecodeExecutor(self.engine.runner, c, self.device, background=False, wakeup=self.wakeup)
+        self.profile = self.executor.profile
+        self.inbox = IncomingRelay(self.incoming, self.wakeup)
+        self.incoming = self.inbox.messages
 
     def remove(self, rid):
+        if self.profile:
+            self.profile.forget(rid)
         if rid in self.decoding:
             self.decoding.remove(rid)
+        job = self.jobs.get(rid)
+        if job:
+            job["retiring"] = True
+        self.reap(rid)
+
+    def reap(self, rid):
+        job = self.jobs.get(rid)
+        if not job or not job["retiring"]:
+            return
+        # Neither logical nor physical pages can be reused while a CUDA
+        # import/forward still references them, even after timeout/cancel.
+        if job["pending_imports"] or any(s.req.request_id == rid for s in self.inflight):
+            return
         self.memory.release(rid)
         self.release(rid)
 
@@ -271,13 +370,18 @@ class DecodeWorker(Worker):
             self.state(req.request_id, "done")
 
     def maybe_commit(self, job):
-        if job["committed"] or job["final"] is None:
+        if job["retiring"] or job["committed"] or job["final"] is None:
             return
         req = job["req"]
         if job["received_tokens"] != req.prompt_len or job["received_chunks"] != job["final"]["chunks"]:
             return
-        torch.cuda.current_stream().synchronize()
+        # received_tokens advances only after the import's CUDA event queries
+        # complete. The executor additionally waits on that event before decode.
+        if job["pending_imports"] or job["ready_event"] is None or not job["ready_event"].query():
+            return
         job["committed"] = True
+        if self.profile:
+            self.profile.mark_commit(req.request_id)
         req.num_computed_tokens = req.prompt_len
         self.state(req.request_id, "commit")
         self.outgoing.put({"kind": "commit_ack", "rid": req.request_id})
@@ -285,10 +389,126 @@ class DecodeWorker(Worker):
         # The FIRST client token is emitted only AFTER commit. It has no KV yet.
         self.emit(job, job["final"]["first_token"])
 
+    def receive_chunk(self, message):
+        meta, payload = message["meta"], message.pop("payload")
+        rid = meta["rid"]
+        job = self.jobs.get(rid)
+        if not job or job["retiring"]:
+            return  # TensorChannel has already drained this announced payload.
+        req = job["req"]
+        if (job["committed"] or meta["seq"] != job["scheduled_chunks"]
+                or meta["start"] != job["scheduled_tokens"] or meta["valid_tokens"] <= 0
+                or meta["start"] + meta["valid_tokens"] > req.prompt_len
+                or meta["start"] % self.cfg.block_size):
+            raise ValueError("Noncontiguous or duplicate KV chunk")
+        start = meta["start"] // self.cfg.block_size
+        pages = req.block_ids[start:start + payload.shape[2]]
+        with torch.cuda.stream(self.import_stream):
+            import_start = time.monotonic()
+            if self.cfg.kv_page_copy == "triton":
+                self.page_copier.unpack(pages, payload)
+            else:
+                unpack_pages(self.caches, pages, payload)
+            ready = torch.cuda.Event()
+            ready.record(self.import_stream)
+        job["scheduled_tokens"] += meta["valid_tokens"]
+        job["scheduled_chunks"] += 1
+        job["pending_imports"] += 1
+        # Keep the staging tensor alive until its last GPU read completes;
+        # do not reuse destination pages or ACK before this event is ready.
+        self.imports.append(dict(meta=meta, payload=payload, ready=ready,
+                                 timing=message.get("timing"), import_start=import_start))
+
+    def poll_imports(self):
+        while self.imports and self.imports[0]["ready"].query():
+            item = self.imports.popleft()
+            meta, rid = item["meta"], item["meta"]["rid"]
+            job = self.jobs[rid]  # The pending-import lease prevents removal.
+            job["pending_imports"] -= 1
+            if job["retiring"]:
+                self.reap(rid)
+                continue
+            job["received_tokens"] += meta["valid_tokens"]
+            job["received_chunks"] += 1
+            job["ready_event"] = item["ready"]
+            self.state(rid, "received_chunk", chunk_seq=meta["seq"],
+                       received_tokens=job["received_tokens"], timing=item["timing"],
+                       import_start_s=item["import_start"] if self.profile else None,
+                       import_completion="cuda_event_query")
+            self.outgoing.put({"kind": "chunk_ack", "rid": rid, "seq": meta["seq"]})
+            self.maybe_commit(job)
+
+    def poll_decode(self):
+        if self.executor.error:
+            raise RuntimeError(self.executor.error)
+        if not self.inflight:
+            return
+        if self.decode_result is None:
+            try:
+                self.decode_result = self.executor.results.get_nowait()
+            except queue.Empty:
+                return
+        if not self.decode_result["done"].query():
+            return
+        batch, result = self.inflight, self.decode_result
+        if len(result["tokens"]) != len(batch):
+            raise RuntimeError("Decode output count differs from in-flight batch")
+        self.inflight, self.decode_result = [], None
+        for item, token in zip(batch, result["tokens"]):
+            rid = item.req.request_id
+            job = self.jobs[rid]
+            if job["retiring"]:
+                self.reap(rid)
+                continue
+            item.req.num_computed_tokens += 1
+            self.event("decode_step", rid, tokens=1)
+            self.emit(job, token)
+
+    def close(self):
+        try:
+            self.executor.close()  # owns ForwardProfiler on its creating thread
+        finally:
+            try:
+                self.inbox.close()
+            finally:
+                try:
+                    self.import_stream.synchronize()
+                    self.imports.clear()
+                finally:
+                    self.channel.close()
+
     def run(self):
+        errors = []
+        def control():
+            torch.cuda.set_device(self.device)
+            try:
+                self.control_loop()
+            except BaseException:
+                errors.append(traceback.format_exc())
+            finally:
+                self.executor.stop()
+        controller = threading.Thread(target=control, name="tinyserve-decode-control", daemon=True)
+        controller.start()
+        try:
+            self.executor.run()
+        finally:
+            self.executor.stop()
+            controller.join(timeout=30)
+        if controller.is_alive():
+            raise RuntimeError("Decode controller failed to stop")
+        if errors or self.executor.error:
+            raise RuntimeError("\n".join([*errors, *([self.executor.error] if self.executor.error else [])]))
+
+    def control_loop(self):
         self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
         running = True
-        while running:
+        while running and not self.executor.stopping.is_set():
+            # Clear before draining: a later producer notification cannot be
+            # lost between checking queues and waiting. Existing items are
+            # drained this iteration even if their old notification is cleared.
+            self.wakeup.clear()
+            if self.inbox.error:
+                raise RuntimeError(self.inbox.error)
             for m in drain(self.commands):
                 if m["kind"] == "stop":
                     running = False
@@ -299,7 +519,9 @@ class DecodeWorker(Worker):
                         continue
                     req = Request(rid, m["ids"], SamplingParams(**m["params"]))
                     self.jobs[rid] = dict(req=req, deadline=m["deadline"], cached_tokens=m["cached_tokens"],
-                        received_tokens=0, received_chunks=0, committed=False, final=None)
+                        received_tokens=0, received_chunks=0, committed=False, final=None,
+                        scheduled_tokens=0, scheduled_chunks=0, pending_imports=0,
+                        ready_event=None, needs_import_wait=True, retiring=False)
                     headroom = min(self.cfg.headroom_tokens, self.cfg.max_model_len - req.prompt_len)
                     self.memory.reserve(rid, req.prompt_len, headroom, time.monotonic())
                     self.state(rid, "wait_reserve")
@@ -317,33 +539,19 @@ class DecodeWorker(Worker):
                 elif m["kind"] == "cancel":
                     self.remove(rid)
                     self.state(rid, "cancelled")
-            for m in drain(self.completed, limit=2):
+            self.poll_imports()
+            # At most two import staging tensors, in addition to the bounded
+            # receive-completion queue. Control/metadata never waits for a forward.
+            for m in drain(self.completed, limit=max(0, 2-len(self.imports))):
                 if m["kind"] == "transport_error":
                     raise RuntimeError(m["error"])
-                meta, payload = m["meta"], m.pop("payload")
-                rid = meta["rid"]
-                job = self.jobs.get(rid)
-                if job:
-                    req = job["req"]
-                    if (meta["seq"] != job["received_chunks"] or meta["start"] != job["received_tokens"]
-                            or meta["valid_tokens"] <= 0
-                            or meta["start"] + meta["valid_tokens"] > req.prompt_len):
-                        raise ValueError("Noncontiguous or duplicate KV chunk")
-                    start = meta["start"] // self.cfg.block_size
-                    pages = req.block_ids[start:start + payload.shape[2]]
-                    unpack_pages(self.caches, pages, payload)
-                    torch.cuda.current_stream().synchronize()
-                    job["received_tokens"] += meta["valid_tokens"]
-                    job["received_chunks"] += 1
-                    self.state(rid, "received_chunk", chunk_seq=meta["seq"],
-                               received_tokens=job["received_tokens"])
-                    self.outgoing.put({"kind": "chunk_ack", "rid": rid, "seq": meta["seq"]})
-                    self.maybe_commit(job)
-                del payload
+                self.receive_chunk(m)
+            self.poll_imports()
             now = time.monotonic()
             for rid, job in list(self.jobs.items()):
-                if now >= job["deadline"]:
+                if not job["retiring"] and now >= job["deadline"]:
                     self.fail(rid, "request_timeout")
+            self.poll_decode()
             for e in self.memory.service(now):
                 if e.kind in ("expand_timeout", "reservation_too_large"):
                     self.fail(e.request_id, e.kind)
@@ -362,7 +570,7 @@ class DecodeWorker(Worker):
                     self.state(e.request_id, "expanded", blocks=e.blocks)
             assert self.memory.free == self.engine.kv.num_free
             batch = []
-            for rid in list(self.decoding):
+            for rid in ([] if self.inflight else list(self.decoding)):
                 job = self.jobs[rid]
                 if rid in self.memory.wait_expand:
                     continue
@@ -370,22 +578,32 @@ class DecodeWorker(Worker):
                 if req.num_computed_tokens >= len(req.block_ids) * self.cfg.block_size:
                     self.memory.expand(rid, now)
                     self.state(rid, "wait_expand")
+                    self.wakeup.set()  # service the new expansion next iteration
                     continue
                 batch.append(ScheduledRequest(req, req.num_computed_tokens, 1))
                 if len(batch) >= min(self.cfg.max_num_seqs, self.cfg.max_batched_tokens):
                     break
             self.metrics(wait_reserve=len(self.memory.wait_reserve), wait_expand=len(self.memory.wait_expand),
-                         decoding=len(self.decoding))
+                         decoding=len(self.decoding), forward_inflight=len(self.inflight),
+                         pending_imports=len(self.imports), retiring=sum(j["retiring"] for j in self.jobs.values()))
             if not running:
                 break
             if batch:
-                tokens, _ = self.engine.runner.run(batch)
-                for item, token in zip(batch, tokens):
-                    item.req.num_computed_tokens += 1
-                    self.event("decode_step", item.req.request_id, tokens=1)
-                    self.emit(self.jobs[item.req.request_id], token)
-            else:
-                time.sleep(.001)
+                ready_events = []
+                for item in batch:
+                    job = self.jobs[item.req.request_id]
+                    if job["needs_import_wait"]:
+                        ready_events.append(job["ready_event"])
+                        job["needs_import_wait"] = False
+                self.inflight = batch
+                self.executor.submit(batch, {
+                    "decoding": len(self.decoding), "not_selected": len(self.decoding)-len(batch),
+                    "wait_reserve": len(self.memory.wait_reserve), "wait_expand": len(self.memory.wait_expand),
+                    "free_kv_blocks": self.engine.kv.num_free}, ready_events)
+            # Decode completion, incoming control messages and received tensors
+            # wake us directly. Poll only unfinished CUDA imports/results; a
+            # bounded idle timeout still services deadlines and stop commands.
+            self.wakeup.wait(.001 if self.imports or self.decode_result is not None else .01)
 
 
 def worker_main(cfg, rank, init_method, commands, outgoing, incoming, results):
@@ -402,6 +620,9 @@ def worker_main(cfg, rank, init_method, commands, outgoing, incoming, results):
                      "error": traceback.format_exc(), "time": time.monotonic()})
     finally:
         if worker:
-            worker.channel.close()
+            try:
+                worker.close()
+            except Exception:
+                print(f"[{worker.role}] Worker shutdown failed:\n{traceback.format_exc()}", flush=True)
         if dist.is_initialized():
             dist.destroy_process_group()

@@ -1,0 +1,4 @@
+# Retain the original stack on newer drivers. Select the build via setup_env.sh.
+torch==2.14.1
+triton==3.8.0; sys_platform == "linux" and platform_machine == "x86_64"
+-r requirements-common.txt

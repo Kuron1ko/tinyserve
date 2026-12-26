@@ -37,11 +37,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--attention-backend", choices=["triton", "torch", "flash_attn"], default="triton")
     parser.add_argument("--trace", default="pd_smoke.jsonl")
     parser.add_argument("--summary", default="artifacts/smoke_summary.json")
     args = parser.parse_args()
     devices = tuple(map(int, args.devices.split(",")))
     cfg = PDConfig(model=args.model, devices=devices,
+        attention_backend=args.attention_backend,
         transport="gloo" if devices[0] == devices[1] else "nccl",
         max_model_len=768, max_num_seqs=4, max_batched_tokens=512,
         prefill_chunk_tokens=256, headroom_tokens=0, efloor_blocks=1,
@@ -53,14 +55,14 @@ def main():
     with PDRuntime(cfg, args.trace) as runtime:
         outputs = asyncio.run(exercise(runtime, prompts))
         metrics = runtime.metrics.copy()
-    # Reference uses the SAME custom tinyserve model, dtype, backend and greedy
-    # sampling. Compare token IDs, not just decoded strings.
+    # Reference uses the same custom model/dtype and the independent torch
+    # attention loop. Compare greedy token IDs, not just decoded strings.
     from serve import Config, Engine, SamplingParams
     engine = Engine(Config(model=args.model, attention_backend="torch", use_cuda_graphs=False,
         block_size=256, max_model_len=768, max_num_seqs=4,
         max_num_batched_tokens=512, gpu_memory_utilization=.40))
     reference = engine.generate(prompts, SamplingParams(temperature=0, max_tokens=8, ignore_eos=True))
-    assert outputs == [o.token_ids for o in reference], "PD output differs from the same-backend reference"
+    assert outputs == [o.token_ids for o in reference], "PD output differs from the torch reference"
     events = [json.loads(line) for line in Path(args.trace).read_text().splitlines()]
     events = events[max(i for i,e in enumerate(events) if e["kind"] == "config") + 1:]
     decode = [e for e in events if e["kind"] == "decode_step"]
@@ -71,6 +73,7 @@ def main():
         assert worker["requests"] == 0, worker
         assert worker["free_kv_blocks"] == worker["total_kv_blocks"], worker
     result = {"ok": True, "devices": devices, "transport": cfg.transport,
+                      "attention_backend": args.attention_backend, "reference_backend": "torch",
                       "prompt_lengths": list(map(len, prompts)), "tokens_per_request": 8,
                       "matched_reference": True, "metrics": metrics}
     Path(args.summary).parent.mkdir(parents=True, exist_ok=True)

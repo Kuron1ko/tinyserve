@@ -41,9 +41,13 @@ def main():
     p.add_argument("--max-num-seqs", type=int, default=16)
     p.add_argument("--max-batched-tokens", type=int, default=1024)
     p.add_argument("--gpu-memory-utilization", type=float, default=.8)
-    p.add_argument("--attention-backend", choices=["torch", "flash_attn"], default="torch")
+    p.add_argument("--attention-backend", choices=["triton", "triton_split_decode", "torch", "flash_attn"], default="triton")
     p.add_argument("--request-timeout-s", type=float, default=120)
+    p.add_argument("--decode-execution", choices=("eager", "graph"), default="eager",
+                   help="Replay CUDA graphs only for pure decode batches")
     a = p.parse_args()
+    if a.decode_execution == "graph" and a.attention_backend == "torch":
+        p.error("Graph decode requires a graph-compatible attention backend")
     if not 0 <= a.device < torch.cuda.device_count() or a.request_timeout_s <= 0:
         p.error("Invalid GPU index or request timeout")
     if Path(a.model).is_dir():
@@ -51,7 +55,7 @@ def main():
     cfg = Config(model=a.model, block_size=256, max_model_len=a.max_model_len,
         max_num_seqs=a.max_num_seqs, max_num_batched_tokens=a.max_batched_tokens,
         gpu_memory_utilization=a.gpu_memory_utilization, attention_backend=a.attention_backend,
-        enable_prefix_caching=True, use_cuda_graphs=False)
+        enable_prefix_caching=True, use_cuda_graphs=a.decode_execution == "graph")
     uvicorn.run(baseline_app(cfg, a.device, a.request_timeout_s), host=a.host, port=a.port)
 
 

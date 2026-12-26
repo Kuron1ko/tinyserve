@@ -1,9 +1,74 @@
 import unittest
 import random
 from pd.policy import Backpressure, DecodeMemoryPolicy, PrefillJob, PrefillPolicy
+from pd.config import PDConfig
 
 
 class PrefillTests(unittest.TestCase):
+    def test_fifo_keeps_partial_head_ahead_of_later_shorter_jobs(self):
+        policy = PrefillPolicy(512, 1024, policy="fifo")
+        for rid, length in [("long", 1100), ("short", 80), ("cached", 1025)]:
+            cached = 1024 if rid == "cached" else 0
+            policy.add(PrefillJob(rid, length, cached))
+        def next_batch():
+            return [(s.request_id, s.start, s.count) for s in policy.schedule()]
+        self.assertEqual(next_batch(), [("long", 0, 512)])
+        self.assertEqual(next_batch(), [("long", 512, 512)])
+        self.assertEqual(next_batch(), [("long", 1024, 76), ("short", 0, 80), ("cached", 1024, 1)])
+        self.assertEqual(next_batch(), [])
+
+    def test_fifo_page_budget_and_sequence_bound(self):
+        policy = PrefillPolicy(512, 1024, long_compute_chunk_tokens=1024, max_seqs=2, policy="fifo")
+        for rid, length in [("s", 300), ("l", 1200), ("tail1", 30), ("tail2", 40)]:
+            policy.add(PrefillJob(rid, length))
+        def next_batch():
+            return [(s.request_id, s.count) for s in policy.schedule()]
+        self.assertEqual(next_batch(), [("s", 300), ("l", 512)])
+        self.assertEqual(next_batch(), [("l", 688), ("tail1", 30)])
+        self.assertEqual(next_batch(), [("tail2", 40)])
+
+    def test_fifo_inherits_single_request_budget_and_allocation_fallback(self):
+        policy = PrefillPolicy(512, 1024, policy="fifo")
+        policy.add(PrefillJob("l", 3000))
+        self.assertEqual(policy.schedule()[0].count, 1024)
+        allowed = lambda _, count: count <= 512
+        self.assertEqual(policy.schedule(allowed)[0].count, 512)
+
+    def test_fifo_stops_at_blocked_head_until_release_or_cancellation(self):
+        policy = PrefillPolicy(512, 1024, policy="fifo")
+        for rid in ("a", "b", "c"):
+            policy.add(PrefillJob(rid, 256))
+        self.assertEqual(policy.schedule(lambda rid, n: rid != "a"), [])
+        self.assertEqual(policy.jobs["a"].computed_tokens, 0)
+        policy.remove("a")
+        self.assertEqual([s.request_id for s in policy.schedule()], ["b", "c"])
+        self.assertFalse(policy.jobs)
+
+    def test_runtime_policy_defaults_and_validation(self):
+        self.assertEqual(PDConfig(model="x").prefill_policy, "mixed")
+        self.assertEqual(PDConfig(model="x", prefill_policy="fifo").prefill_policy, "fifo")
+        with self.assertRaises(ValueError):
+            PDConfig(model="x", prefill_policy="unknown")
+        with self.assertRaises(ValueError):
+            PrefillPolicy(512, 1024, policy="unknown")
+
+    def test_separate_long_compute_and_short_queue_threshold(self):
+        p = PrefillPolicy(512, 1024, long_compute_chunk_tokens=1024)
+        p.add(PrefillJob("a", 1800))
+        p.add(PrefillJob("b", 1500))
+        self.assertEqual([(s.request_id, s.count) for s in p.schedule()], [("a", 1024)])
+        self.assertEqual(list(p.active), ["b", "a"])  # 776 remaining is still long
+        self.assertEqual([(s.request_id, s.count) for s in p.schedule()], [("b", 1024)])
+        self.assertEqual(list(p.short), ["b"])  # 476 remaining now fits short
+        self.assertEqual([(s.request_id, s.count) for s in p.schedule()], [("b", 476), ("a", 512)])
+
+    def test_competing_long_allocation_falls_back_to_base_chunk(self):
+        p = PrefillPolicy(512, 1024, long_compute_chunk_tokens=1024)
+        for rid in ("a", "b"):
+            p.add(PrefillJob(rid, 1600))
+        self.assertEqual([(s.request_id, s.count) for s in p.schedule(lambda rid, n: n <= 512)],
+                         [("a", 512), ("b", 512)])
+
     def test_alternation_and_donation(self):
         p = PrefillPolicy(256, 1024)
         p.add(PrefillJob("s1", 80)); p.add(PrefillJob("s2", 90))
@@ -53,10 +118,57 @@ class PrefillTests(unittest.TestCase):
         p.add(PrefillJob("s", 80)); p.add(PrefillJob("l", 800))
         self.assertEqual([s.request_id for s in p.schedule(lambda rid, n: rid != "s")], ["l"])
 
-    def test_request_runs_at_most_one_chunk_per_forward(self):
+    def test_single_request_uses_budget_in_one_slice(self):
         p = PrefillPolicy(256, 4096)
         p.add(PrefillJob("l", 4096))
-        self.assertEqual(len(p.schedule()), 1)
+        self.assertEqual([(s.request_id, s.start, s.count) for s in p.schedule()], [("l", 0, 4096)])
+        self.assertFalse(p.jobs)
+
+    def test_single_long_uses_1024_then_moves_partial_tail_to_short(self):
+        p = PrefillPolicy(512, 1024)
+        p.add(PrefillJob("l", 1300))
+        self.assertEqual([(s.start, s.count) for s in p.schedule()], [(0, 1024)])
+        self.assertEqual(list(p.short), ["l"])
+        self.assertEqual([(s.start, s.count) for s in p.schedule()], [(1024, 276)])
+        self.assertFalse(p.jobs)
+
+    def test_single_final_slice_above_chunk_is_not_padded(self):
+        p = PrefillPolicy(512, 1024)
+        p.add(PrefillJob("l", 769))
+        self.assertEqual([(s.start, s.count) for s in p.schedule()], [(0, 769)])
+        self.assertFalse(p.jobs)
+
+    def test_multi_request_limit_is_fixed_at_schedule_entry(self):
+        p = PrefillPolicy(512, 2048)
+        p.add(PrefillJob("s", 100)); p.add(PrefillJob("l", 2048))
+        self.assertEqual([(s.request_id,s.count) for s in p.schedule()], [("s",100),("l",512)])
+        self.assertEqual([(s.start,s.count) for s in p.schedule()], [(512,1536)])
+
+    def test_waiting_jobs_count_as_competition_even_with_one_batch_slot(self):
+        p = PrefillPolicy(512, 1024, active_limit=1, max_seqs=1)
+        p.add(PrefillJob("a", 2048)); p.add(PrefillJob("b", 2048))
+        self.assertEqual(list(p.waiting), ["b"])
+        self.assertEqual([(s.request_id,s.count) for s in p.schedule()], [("a",512)])
+
+    def test_new_arrival_restores_chunk_limit_on_next_forward(self):
+        p = PrefillPolicy(512, 1024)
+        p.add(PrefillJob("l", 4096))
+        self.assertEqual(p.schedule()[0].count,1024)
+        p.add(PrefillJob("s",256))
+        self.assertEqual([(s.request_id,s.count) for s in p.schedule()], [("s",256),("l",512)])
+
+    def test_enlarged_allocation_failure_falls_back_without_losing_progress(self):
+        p = PrefillPolicy(512, 1024)
+        p.add(PrefillJob("l", 2048))
+        attempts = []
+        def allocate(rid, n):
+            attempts.append((rid,n))
+            return n <= 512
+        self.assertEqual([(s.start,s.count) for s in p.schedule(allocate)], [(0,512)])
+        self.assertEqual(attempts,[("l",1024),("l",512)])
+        self.assertEqual(p.schedule(lambda *_: False),[])
+        self.assertEqual(p.jobs["l"].computed_tokens,512)
+        self.assertEqual([(s.start,s.count) for s in p.schedule()], [(512,1024)])
 
     def test_finite_mixed_workload_completes_without_losing_tokens(self):
         rng = random.Random(42)

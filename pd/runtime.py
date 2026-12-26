@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict
+from pathlib import Path
 
 
 class PDRuntime:
@@ -27,6 +28,14 @@ class PDRuntime:
         self.processes = []
         self.reader = None
         self.trace = open(trace_path, "a", encoding="utf-8") if trace_path else None
+        self.diagnostics = None
+        if config.profile_dir:
+            directory = Path(config.profile_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            self.diagnostics = (directory / "events.jsonl").open("x", encoding="utf-8", buffering=131072)
+            self.diagnostics.write(json.dumps({"kind": "config", "version": 1, "config": asdict(config)}) + "\n")
+            self.diagnostics.flush()
+        self.last_diagnostic_flush = time.monotonic()
         if self.trace:
             self.trace.write(json.dumps({"kind": "config", "config": asdict(config)}) + "\n")
             self.trace.flush()
@@ -83,6 +92,12 @@ class PDRuntime:
             if self.trace:
                 self.trace.write(json.dumps(event) + "\n")
                 self.trace.flush()
+            if self.diagnostics:
+                self.diagnostics.write(json.dumps(event) + "\n")
+                now = time.monotonic()
+                if now - self.last_diagnostic_flush >= 1:
+                    self.diagnostics.flush()
+                    self.last_diagnostic_flush = now
             kind, role = event["kind"], event.get("role")
             if kind == "ready":
                 self.ready_roles.add(role)
@@ -102,6 +117,11 @@ class PDRuntime:
                     except RuntimeError:
                         pass
 
+    def record_phase(self, rid, name, at=None, **fields):
+        if self.diagnostics:
+            self.results.put(dict(kind="phase", role="HTTP", rid=rid, name=name,
+                                  time=time.monotonic() if at is None else at, **fields))
+
     async def generate(self, ids, params, request_id=None):
         if self.closed or self.fatal:
             raise RuntimeError(self.fatal or "Runtime is closed")
@@ -112,6 +132,7 @@ class PDRuntime:
                 raise ValueError("Duplicate request ID")
             self.streams[rid] = (loop, q)
         deadline = time.monotonic() + self.config.request_timeout_s
+        self.record_phase(rid, "submitted", prompt_tokens=len(ids))
         self.commands[0].put({"kind": "add", "rid": rid, "ids": list(ids),
                               "params": params, "deadline": deadline})
         finished = False
@@ -155,6 +176,8 @@ class PDRuntime:
             self.reader.join(timeout=1)
         if self.trace:
             self.trace.close()
+        if self.diagnostics:
+            self.diagnostics.close()
         for q in [*self.commands, self.p_to_d, self.d_to_p, self.results]:
             q.cancel_join_thread()
             q.close()

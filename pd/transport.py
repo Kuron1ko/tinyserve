@@ -28,14 +28,20 @@ def unpack_pages(caches, page_ids, payload):
 
 
 class TensorChannel:
-    def __init__(self, rank, device, backend, metadata_out, completion):
+    def __init__(self, rank, device, backend, metadata_out, completion, diagnostics=False,
+                 trace_send_done=None, page_copier=None):
         self.rank, self.device, self.backend = rank, device, backend
         self.metadata_out, self.completion = metadata_out, completion
+        self.diagnostics = diagnostics
+        self.trace_send_done = trace_send_done
+        self.page_copier = page_copier
         self.tasks = queue.Queue()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def submit(self, task):
+        if self.diagnostics:
+            task["submitted_s"] = time.monotonic()
         self.tasks.put(task)
 
     def _run(self):
@@ -51,28 +57,46 @@ class TensorChannel:
                     self.completion.put({"kind": "send_done", "rid": meta["rid"], "seq": meta["seq"]})
                     continue
                 start = time.monotonic()
+                timing = {"queued_s": task["submitted_s"], "start_s": start} if self.diagnostics else None
                 with torch.cuda.stream(stream):
                     if self.rank == 0:
                         # The event marks completed model work, not optimistic
                         # scheduler counters. Source pages stay pinned until final commit.
                         stream.wait_event(task["ready_event"])
-                        payload = pack_pages(task["caches"], task["page_ids"])
+                        payload = (self.page_copier.pack(task["page_ids"]) if self.page_copier
+                                   else pack_pages(task["caches"], task["page_ids"]))
                         wire = payload if self.backend == "nccl" else payload.cpu()
                         stream.synchronize()
+                        if timing is not None:
+                            timing["pack_ready_s"] = time.monotonic()
                         self.metadata_out.put({"kind": "chunk", **meta, "shape": list(payload.shape)})
+                        if timing is not None:
+                            timing["send_start_s"] = time.monotonic()
                         dist.send(wire, dst=1)
                         stream.synchronize()
-                        self.completion.put({"kind": "send_done", "rid": meta["rid"],
-                                             "seq": meta["seq"], "seconds": time.monotonic() - start,
-                                             "bytes": payload.numel() * payload.element_size()})
+                        if timing is not None:
+                            timing["end_s"] = time.monotonic()
+                        notice = {"kind": "send_done", "rid": meta["rid"], "seq": meta["seq"],
+                                  "seconds": time.monotonic() - start,
+                                  "bytes": payload.numel() * payload.element_size(), "timing": timing}
+                        if self.trace_send_done is None:
+                            self.completion.put(notice)
+                        else:
+                            put_start = time.monotonic()
+                            self.completion.put(notice)
+                            put_end = time.monotonic()
+                            self.trace_send_done("send_done_put", meta["rid"], chunk_seq=meta["seq"],
+                                                 start_s=put_start, end_s=put_end, capacity=self.completion.maxsize)
                     else:
                         wire = torch.empty(meta["shape"], dtype=torch.bfloat16,
                                            device=self.device if self.backend == "nccl" else "cpu")
                         dist.recv(wire, src=0)
                         payload = wire if self.backend == "nccl" else wire.to(self.device)
                         stream.synchronize()
+                        if timing is not None:
+                            timing["end_s"] = time.monotonic()
                         self.completion.put({"kind": "received", "meta": meta, "payload": payload,
-                                             "seconds": time.monotonic() - start})
+                                             "seconds": time.monotonic() - start, "timing": timing})
                     del payload, wire
         except BaseException:
             self.completion.put({"kind": "transport_error", "error": traceback.format_exc()})

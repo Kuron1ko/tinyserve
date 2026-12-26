@@ -1,4 +1,9 @@
 from dataclasses import dataclass
+import math
+
+
+COST_POLICIES = ("fifo_cost", "fifo_wait_cost")
+PREFILL_POLICIES = ("mixed", "fifo", "adaptive", "fifo_slack", *COST_POLICIES)
 
 
 @dataclass(frozen=True)
@@ -6,7 +11,7 @@ class PDConfig:
     model: str
     devices: tuple[int, int] = (0, 1)
     transport: str = "nccl"
-    attention_backend: str = "torch"
+    attention_backend: str = "triton"
     block_size: int = 256
     prefill_chunk_tokens: int = 512
     max_batched_tokens: int = 1024
@@ -24,8 +29,42 @@ class PDConfig:
     startup_timeout_s: float = 300
     communication_timeout_s: float = 60
     max_queued_requests: int = 256
+    profile_dir: str = ""
+    profile_sample_every: int = 20
+    profile_trace_steps: int = 0
+    profile_trace_after_s: float = 60.0
+    profile_trace_role: str = "D"
+    reserve_timing: str = "after_first_prefill"
+    long_compute_chunk_tokens: int = 0  # 0 inherits prefill_chunk_tokens
+    p_send_done_queue_size: int = 2
+    prefill_policy: str = "mixed"
+    kv_page_copy: str = "layer"
+    prefill_cost_model: str = ""
+    prefill_cost_max_extra_ms: float = 0.0
+    decode_execution: str = "eager"
 
     def __post_init__(self):
+        if self.decode_execution not in ("eager", "graph"):
+            raise ValueError("decode_execution must be eager or graph")
+        if self.decode_execution == "graph" and self.attention_backend == "torch":
+            raise ValueError("Graph decode requires a graph-compatible attention backend")
+        if self.kv_page_copy not in ("layer", "triton"):
+            raise ValueError("kv_page_copy must be layer or triton")
+        if self.prefill_policy not in PREFILL_POLICIES:
+            raise ValueError(f"prefill_policy must be one of {PREFILL_POLICIES}")
+        if self.prefill_policy in COST_POLICIES:
+            if not self.prefill_cost_model:
+                raise ValueError(f"{self.prefill_policy} requires --prefill-cost-model")
+            if self.prefill_policy == "fifo_cost" and not math.isfinite(self.prefill_cost_max_extra_ms):
+                raise ValueError("prefill_cost_max_extra_ms must be finite")
+        if self.reserve_timing not in ("after_first_prefill", "admission"):
+            raise ValueError("reserve_timing must be after_first_prefill or admission")
+        if self.profile_trace_role not in ("P", "D", "both"):
+            raise ValueError("profile_trace_role must be P, D, or both")
+        if self.profile_sample_every < 1 or self.profile_trace_steps < 0 or self.profile_trace_after_s < 0:
+            raise ValueError("Invalid profiling sampling/window settings")
+        if self.profile_trace_steps and not self.profile_dir:
+            raise ValueError("profile_trace_steps requires profile_dir")
         if self.block_size != 256:
             raise ValueError("This version uses 256-token KV pages.")
         if self.transport not in ("nccl", "gloo"):
@@ -34,7 +73,7 @@ class PDConfig:
             raise ValueError("Exactly two nonnegative device indices are required")
         if self.transport == "nccl" and self.devices[0] == self.devices[1]:
             raise ValueError("NCCL workers require distinct GPUs; use gloo for single-GPU functional testing")
-        if self.attention_backend not in ("torch", "flash_attn"):
+        if self.attention_backend not in ("triton", "triton_split_decode", "torch", "flash_attn"):
             raise ValueError("Unsupported attention backend")
         for name in ("prefill_chunk_tokens", "max_batched_tokens"):
             value = getattr(self, name)
@@ -42,7 +81,9 @@ class PDConfig:
                 raise ValueError(f"{name} must be a positive multiple of block_size")
         if self.prefill_chunk_tokens > self.max_batched_tokens:
             raise ValueError("prefill_chunk_tokens cannot exceed max_batched_tokens")
-        if min(self.max_num_seqs, self.long_active_limit, self.max_queued_requests) < 1:
+        if not 0 <= self.long_compute_chunk_tokens <= self.max_batched_tokens or self.long_compute_chunk_tokens % self.block_size:
+            raise ValueError("long_compute_chunk_tokens must be 0 or a whole-page size within max_batched_tokens")
+        if min(self.max_num_seqs, self.long_active_limit, self.max_queued_requests, self.p_send_done_queue_size) < 1:
             raise ValueError("Queue/sequence limits must be positive")
         if self.max_model_len < self.block_size or min(self.headroom_tokens, self.efloor_blocks) < 0:
             raise ValueError("Invalid context or reservation limits")

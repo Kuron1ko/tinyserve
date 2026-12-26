@@ -2,7 +2,7 @@
 tinyserve: a small vLLM-style inference engine in one file.
 
 This is a simpler implementation of Paged KV Cache with prefix caching, 
-continuous batching with chunked prefill, FlashAttention (or a pure torch reference), 
+continuous batching with chunked prefill, batched Triton/FlashAttention (or a torch reference),
 CUDA graphs for decoding and an OpenAI-compatible HTTP Server
 """
 import argparse
@@ -22,7 +22,6 @@ import warnings
 import gc
 
 import numpy as np
-import pandas as pd
 import torch
 import torch.nn.functional as F
 import torch.nn as nn
@@ -31,18 +30,20 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig
 from transformers import AutoTokenizer, GenerationConfig
-from transformers import AutoModelForCausalLM
-from datasets import load_dataset
 
 from fastapi import Request as HTTPRequest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
+from pd import batch_composition
 
+FLASH_ATTN_IMPORT_ERROR = ""
 try:
     from flash_attn import flash_attn_varlen_func
     FLASH_ATTN_AVAILABLE = True
-except:
+except Exception as exc:
+    # Keep optional-extension failures available for an explicit selection error.
     FLASH_ATTN_AVAILABLE = False
+    FLASH_ATTN_IMPORT_ERROR = str(exc)
 
 
 @dataclass
@@ -51,7 +52,7 @@ class Config:
     model: str
     dtype: torch.dtype = torch.bfloat16 # bfloat16 inference by default
     max_model_len: str = 4096 # max prompt + output we accept
-    attention_backend: str = "flash_attn" # "flash_attn" (fast) | "torch" (reference)
+    attention_backend: str = "triton" # batched paged: triton / flash_attn; reference: torch
 
     # toks per kv-cache page. 0 = pick for backend, flash-attn only supports
     # pages that are multiples of 256, vllm actually has its own fork for
@@ -69,14 +70,25 @@ class Config:
 
 
     def __post_init__(self):
-        # if flash_attn not available dont use
+        if self.attention_backend not in ATTENTION_BACKENDS:
+            raise ValueError(f"Unknown attention backend: {self.attention_backend}")
+        # Performance experiments must never silently switch to the reference loop.
         if self.attention_backend == "flash_attn" and not FLASH_ATTN_AVAILABLE:
-            warnings.warn("flash attention not available, default to torch")
-            self.attention_backend = "torch"
+            raise RuntimeError(f"flash_attn is unavailable: {FLASH_ATTN_IMPORT_ERROR}. "
+                               "Install a compatible extension or select --attention-backend triton.")
+        if self.attention_backend in ("triton", "triton_split_decode"):
+            try:
+                import paged_attention
+            except ImportError as exc:
+                raise RuntimeError("Triton paged attention is unavailable; install requirements.txt "
+                                   "in the Linux CUDA environment. No reference fallback is used.") from exc
 
         # set page size as small as possible based on backend
         if self.block_size == 0:
-            self.block_size = 256 if self.attention_backend == "flash_attn" else 16
+            self.block_size = 256 if self.attention_backend != "torch" else 16
+
+        if self.attention_backend == "flash_attn" and self.block_size % 256:
+            raise ValueError("FlashAttention requires a page size divisible by 256")
 
         # our manually looped torch implementation cant be cuda graphed
         if self.attention_backend == "torch":
@@ -492,9 +504,7 @@ class ScheduledRequest:
         True: This step reaches the end of the current sequence (finish prefill
               or decode). The sampled next token is real and we append it
         
-        False: chunked prefill stops mid prompt, you still run those tokens
-               to write KV, but th elast positions sampled token is junk and we 
-               throw it away, the next step continues the prompt
+        False: this chunk only writes KV. The next token is already in the prompt.
         
         num_tokens here is len(token_ids) which during prefill is just the prompt, 
         after a real sample, the scheduler's caller appends a token, so next step
@@ -829,7 +839,18 @@ def flash_attention(q, k_cache, v_cache, meta, scale):
     )
 
 ### SOME GLOBAL VARIABLES FOR SELECTING ATTENTION
-ATTENTION_BACKENDS = {"flash_attn": flash_attention, "torch": torch_ref_attention}
+def triton_attention(q, k_cache, v_cache, meta, scale):
+    from paged_attention import paged_attention
+    return paged_attention(q, k_cache, v_cache, meta, scale)
+
+
+def triton_split_decode_attention(q, k_cache, v_cache, meta, scale):
+    from paged_attention import paged_attention
+    return paged_attention(q, k_cache, v_cache, meta, scale, split_decode=True)
+
+
+ATTENTION_BACKENDS = {"triton": triton_attention, "triton_split_decode": triton_split_decode_attention,
+                      "flash_attn": flash_attention, "torch": torch_ref_attention}
 ATTN_META: AttnMetadata | None = None
 ATTN_FN = flash_attention
 
@@ -1073,10 +1094,14 @@ class ModelRunner:
     for simplicity 
     """
 
+    batch_composition = None
+
     def __init__(self, cfg):
 
         self.cfg = cfg
         torch.manual_seed(cfg.seed)
+        if batch_composition.enabled():
+            self.batch_composition = batch_composition.BatchComposition()
 
         # load the model
         self.model = load_model(cfg.model, cfg.dtype, cfg.max_model_len)
@@ -1111,6 +1136,7 @@ class ModelRunner:
 
         # Place to store graphs
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+        self.decode_graph_replays = 0
 
     @torch.inference_mode()
     def allocate_kv_cache(self):
@@ -1173,6 +1199,13 @@ class ModelRunner:
         print(f"[tinyserve] KV cache: {num_blocks} blocks x {self.cfg.block_size} tokens = "
               f"{num_blocks * self.cfg.block_size:,} tokens "
               f"({num_blocks * bytes_per_block / 2**30:.1f} GB)")
+
+        print(f"[tinyserve] attention backend: {self.cfg.attention_backend}", flush=True)
+        if self.cfg.attention_backend in ("triton", "triton_split_decode"):
+            from paged_attention import warmup
+            cache = self.model.layers[0].self_attn.kv_cache
+            warmup(cache[0], cache[1], self.H, self.max_blocks_per_seq,
+                   split_decode=self.cfg.attention_backend == "triton_split_decode")
         
         return num_blocks
 
@@ -1240,7 +1273,8 @@ class ModelRunner:
             qsl.append(qsl[-1] + n)                       # request i owns q[qsl[i]:qsl[i+1]]
             seq_lens.append(start + n)                    # kv_len after this step's write
             bt[i, : len(blocks)] = blocks                 # page-table row
-            logit_rows.append(qsl[-1] - 1)                # last packed row -> sample logits here
+            if s.completes_prompt:
+                logit_rows.append(qsl[-1] - 1)
 
         # Dummy decode reqeuests so T and B match the captured graph, 
         # slot 0 writes into the null page, outputs are never sampled
@@ -1283,8 +1317,17 @@ class ModelRunner:
         # where small batches are common, then every 8 upto max_num_seqs, 
         # a live batch of N picks the smallest bucket >= N and pads the
         # rest with dummy 1 token requests on the null page
-        sizes = [1, 2, 4] + list(range(8, self.cfg.max_num_seqs + 1, 8))
-        return [s for s in sizes if s <= self.cfg.max_num_seqs]
+        limit = min(self.cfg.max_num_seqs, self.cfg.max_num_batched_tokens)
+        sizes = [1, 2, 4, *range(8, limit + 1, 8), limit]
+        return sorted({s for s in sizes if 0 < s <= limit})
+
+    def decode_metrics(self):
+        metrics = {"decode_execution": "graph" if self.graphs else "eager",
+                   "decode_graph_buckets": sorted(self.graphs),
+                   "decode_graph_replays": self.decode_graph_replays}
+        if self.batch_composition is not None:
+            metrics["batch_composition"] = self.batch_composition.snapshot()
+        return metrics
 
     @torch.inference_mode()
     def capture_cuda_graphs(self):
@@ -1334,34 +1377,37 @@ class ModelRunner:
         print(f"[tinyserve] captured {len(self.graphs)} decode CUDA graphs in {time.time() - t:.1f}s")
 
     @torch.inference_mode()
-    def run(self, batch: list[ScheduledRequest]) -> tuple[list[int], torch.Tensor]:
+    def run(self, batch: list[ScheduledRequest]) -> tuple[list[int], torch.Tensor | None]:
+        """Write KV for the whole batch. Return samples and logits in completing-request order."""
         global ATTN_META
 
         # Graphs are decode-only. q_len is always 1 and T == bucket size.
         # A prefill chunk (num_new > 1) changes T every step. we don't
         # capture a graph per (T, B) pair, so those go eager.
-        is_decode = all(s.num_new == 1 for s in batch)
-
-        # Smallest bucket that fits this batch. None if N > every captured size
-        # shouldn't happen if graph_sizes covers max_num_seqs.
-        size = next((s for s in self.graph_sizes() if s >= len(batch)), None)
+        size = None
+        if self.graphs and all(s.num_new == 1 and s.num_computed >= s.req.prompt_len for s in batch):
+            size = min((n for n in self.graphs if n >= len(batch)), default=None)
 
         # if we are decode only we can use cuda graph
-        if self.graphs and is_decode and size is not None:
+        if size is not None:
             # Pad to the captured shape. Real rows first, dummy decode rows
             # after. Dummies write slot 0 (null page) and are not in rows.
             T, ATTN_META, rows = self._prepare(batch, pad_to=size, for_graph=True)
             graph, out = self.graphs[size]
             graph.replay()                 # one launch, no allocs, same addresses
+            self.decode_graph_replays += 1
             hidden = out                   # the buffer captured above
         else:
             T, ATTN_META, rows = self._prepare(batch)   # true T, true max(seq_lens)
             hidden = self.model(self.input_ids[:T], self.positions[:T])
 
-        # hidden is packed [T, ...]. rows indexes the last query of each
-        # real request (the token we sample). Graph padding is skipped.
+        if self.batch_composition is not None:
+            self.batch_composition.record(batch, graph_replayed=size is not None)
+        if not rows:
+            return [], None
+        sampling_batch = batch if len(rows) == len(batch) else [s for s in batch if s.completes_prompt]
         logits = self.model.logits(hidden[rows])
-        return sample(logits, [s.req.params for s in batch]), logits
+        return sample(logits, [s.req.params for s in sampling_batch]), logits
 
 ### ENGINE
 @dataclass
@@ -1538,18 +1584,12 @@ class Engine:
         if not batch:
             return []
 
-        # packed forward. tokens[i] is a sample from the last query row of batch[i]
         tokens, logits = self.runner.run(batch)
 
         outputs = []
-        for i, (s, tok) in enumerate(zip(batch, tokens)):
+        completing = (s for s in batch if s.completes_prompt)
+        for i, (s, tok) in enumerate(zip(completing, tokens, strict=True)):
             req = s.req
-
-            # chunked prefill that stops mid-prompt, we wrote k/v for those tokens
-            # but the last position is not the next output token, so we throw
-            # these samples away
-            if not s.completes_prompt:
-                continue
 
             # Teacher forcing (equivalence tests). ignore the sample and
             # append a predetermined id so two engines walk the same path.
@@ -2069,6 +2109,9 @@ def load_benchmark_prompts(tok, num_prompts: int, edges: list[int], seed: int, c
     own length, without the shared prefix.
     """
 
+    # Dataset tooling is only needed by this standalone benchmark, not serving.
+    from datasets import load_dataset
+
     alpaca = load_dataset("tatsu-lab/alpaca", split="train")
     dolly = load_dataset("databricks/databricks-dolly-15k", split="train")
     texts = ([x["instruction"] + (x["input"] or "") for x in alpaca]
@@ -2197,6 +2240,10 @@ def benchmark(a):
 
     Each run is freed before the next one starts, so each gets the whole card.
     """
+    # Keep optional reporting/HF benchmark imports off the serving startup path.
+    import pandas as pd
+    from transformers import AutoModelForCausalLM
+
     tok = AutoTokenizer.from_pretrained(a.model)
     stop_ids = {tok.eos_token_id}
 
@@ -2283,7 +2330,7 @@ def main():
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--attention-backend", default="flash_attn", choices=["flash_attn", "torch"])
+    ap.add_argument("--attention-backend", default="triton", choices=tuple(ATTENTION_BACKENDS))
     ap.add_argument("--max-model-len", type=int, default=8192)
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--max-num-batched-tokens", type=int, default=2048)

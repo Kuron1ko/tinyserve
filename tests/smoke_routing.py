@@ -95,6 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--attention-backend", choices=["triton", "torch", "flash_attn"], default="triton")
     parser.add_argument("--output-dir", default="artifacts/routing_smoke")
     args = parser.parse_args()
     devices = tuple(map(int, args.devices.split(",")))
@@ -119,6 +120,7 @@ def main():
             for index, device in enumerate(devices):
                 log = stack.enter_context(open(output / f"replica{index}.log", "w"))
                 command = [sys.executable, "-u", "baseline_server.py", "--model", args.model,
+                    "--attention-backend", args.attention_backend,
                     "--device", str(device), "--port", str(ports[index]), "--max-model-len", "768",
                     "--max-num-seqs", "4", "--max-batched-tokens", "512", "--gpu-memory-utilization", ".4"]
                 processes.append(subprocess.Popen(command, cwd=root, stdout=log, stderr=subprocess.STDOUT))
@@ -140,6 +142,7 @@ def main():
                 else:
                     raise TimeoutError(f"Startup timed out; inspect {output}")
             outputs, metrics, states = asyncio.run(exercise(url, backends, prompts))
+            assert all(s["attention_backend"] == args.attention_backend for s in states)
             log = stack.enter_context(open(output / "bench.log", "w"))
             subprocess.run([sys.executable, "bench_pd.py", "--model", args.model, "--urls", url,
                 "--warmup-urls", ",".join(backends), "--requests", "4", "--rate", "4",
@@ -163,6 +166,7 @@ def main():
     expected = reference.generate(prompts, SamplingParams(temperature=0, max_tokens=8, ignore_eos=True))
     assert outputs == [o.token_ids for o in expected]
     summary = {"ok": True, "devices": devices, "matched_reference": True, "busy_replica_avoided": True,
+               "attention_backend": args.attention_backend, "reference_backend": "torch",
                "fifo_decisions": True, "cancel_reclaimed": True, "benchmark_succeeded": bench["succeeded"],
                "router_metrics": metrics, "replica_states": states}
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

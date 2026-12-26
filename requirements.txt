@@ -1,14 +1,5 @@
-# Python 3.10-3.12, Linux x86_64. Install via scripts/setup_env.sh so torch's
-# CUDA wheel is selected explicitly BEFORE installing this file.
-# Direct dependencies are pinned; resolved transitive versions are recorded in
-# artifacts/environment.freeze.txt after setup.
-torch==2.14.1
-transformers==5.20.0
-huggingface-hub==2.2.0
-safetensors==0.8.0
-datasets==5.1.0
-numpy==2.2.6
-pandas==2.3.3
-fastapi==0.162.5
-uvicorn==0.54.0
-httpx==0.28.1
+# CUDA 12.4, Linux x86_64, Python 3.10-3.12.
+# bash scripts/setup_env.sh cu124 selects the official +cu124 wheel first.
+torch==2.6.0
+triton==3.2.0; sys_platform == "linux" and platform_machine == "x86_64"
+-r requirements-common.txt

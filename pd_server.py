@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from transformers import AutoTokenizer
 
-from pd.config import PDConfig
+from pd.config import COST_POLICIES, PDConfig, PREFILL_POLICIES
 from pd.runtime import PDRuntime
 from serve import Detokenizer
 
@@ -51,6 +51,7 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
         return {"object": "list", "data": [{"id": cfg.model, "object": "model"}]}
 
     async def respond(request, chat):
+        handler_start = time.monotonic()
         try:
             body = await request.json()
             if chat:
@@ -83,6 +84,9 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
         created, out_ids = int(time.time()), []
         detok = Detokenizer(tokenizer)
         runtime = holder["runtime"]
+        diagnostic = getattr(runtime, "record_phase", None)
+        if diagnostic:
+            diagnostic(rid, "http_received", at=handler_start, prompt_tokens=len(ids))
 
         def format_result(event, streaming):
             token = event["token_id"]
@@ -118,7 +122,10 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
                         async for event in stream:
                             if await request.is_disconnected():
                                 return
-                            yield "data: " + json.dumps(format_result(event, True)) + "\n\n"
+                            payload = "data: " + json.dumps(format_result(event, True)) + "\n\n"
+                            if diagnostic and len(out_ids) == 1:
+                                diagnostic(rid, "first_sse_yield")
+                            yield payload
                 except (RuntimeError, TimeoutError) as exc:
                     yield "data: " + json.dumps({"error": {"message": str(exc)}}) + "\n\n"
                 yield "data: [DONE]\n\n"
@@ -150,12 +157,16 @@ def build_parser(description=__doc__):
     parser.add_argument("--model", default=os.environ.get("MODEL"), required=not os.environ.get("MODEL"))
     parser.add_argument("--devices", default="0,1", help="P,D GPU indices; 0,0 with gloo is functional testing only")
     parser.add_argument("--transport", choices=["nccl", "gloo"], default="nccl")
-    parser.add_argument("--attention-backend", choices=["torch", "flash_attn"], default="torch")
+    parser.add_argument("--attention-backend", choices=["triton", "triton_split_decode", "torch", "flash_attn"], default="triton")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--trace", help="Append detailed worker events as JSONL")
     defaults = PDConfig(model="placeholder")
-    excluded = {"model", "devices", "transport", "attention_backend"}
+    parser.add_argument("--prefill-policy", choices=PREFILL_POLICIES, default=defaults.prefill_policy,
+                        help="Prefill scheduling mode; cost-based FIFO modes require --prefill-cost-model")
+    parser.add_argument("--decode-execution", choices=("eager", "graph"), default=defaults.decode_execution,
+                        help="D-only model forward execution; P always runs eager")
+    excluded = {"model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution"}
     for field in fields(PDConfig):
         if field.name not in excluded:
             value = getattr(defaults, field.name)
@@ -169,6 +180,11 @@ def config_from_args(parser, args):
         values["devices"] = tuple(int(v) for v in args.devices.split(","))
         if Path(values["model"]).is_dir():
             values["model"] = str(Path(values["model"]).resolve())
+        if values["prefill_policy"] in COST_POLICIES and values["prefill_cost_model"]:
+            location = Path(values["prefill_cost_model"]).expanduser().resolve()
+            if not location.is_file():
+                parser.error(f"Prefill cost calibration file does not exist: {location}")
+            values["prefill_cost_model"] = str(location)
         cfg = PDConfig(**values)
     except ValueError as exc:
         parser.error(str(exc))
@@ -176,6 +192,10 @@ def config_from_args(parser, args):
         parser.error(f"Requested GPUs {cfg.devices}, found {torch.cuda.device_count()} GPU(s)")
     if args.trace:
         Path(args.trace).parent.mkdir(parents=True, exist_ok=True)
+    if cfg.profile_dir:
+        # Both independent launchers must write into the same absolute directory.
+        from dataclasses import replace
+        cfg = replace(cfg, profile_dir=str(Path(cfg.profile_dir).resolve()))
     return cfg
 
 

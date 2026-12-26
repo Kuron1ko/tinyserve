@@ -1,0 +1,12 @@
+# Shared by all CUDA builds. Keep the tokenizer used for frozen workload replay.
+transformers==5.20.0
+tokenizers==0.23.3
+huggingface-hub==2.2.0
+safetensors==0.8.0
+numpy==2.2.6
+fastapi==0.162.5
+uvicorn==0.54.0
+httpx==0.28.1
+# Bundled data/reporting tools; serving and frozen JSONL replay do not import these.
+datasets==5.1.0
+pandas==2.3.3
