@@ -1,13 +1,25 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.v2_resources import aggregate, devices, poll, summarize
+from scripts.v2_resources import aggregate, devices, poll, sample, summarize
 
 
 class ResourceTests(unittest.TestCase):
+    def test_sampling_resumes_after_timeout_without_inventing_values(self):
+        with tempfile.TemporaryDirectory() as folder, patch("scripts.v2_resources.signal.signal"), \
+                patch("scripts.v2_resources.threading.Event") as stop, \
+                patch("scripts.v2_resources.poll") as query:
+            stop.return_value.is_set.side_effect = [False, False, True]
+            query.side_effect = [subprocess.TimeoutExpired("nvidia-smi", 5), [{"index": 2, "unix_ns": 81}]]
+            path = Path(folder) / "samples.jsonl"
+            sample(path, .5, [2])
+            self.assertEqual(json.loads(path.read_bytes()), {"index": 2, "unix_ns": 81})
+            self.assertEqual(stop.return_value.wait.call_count, 2)
+
     def test_device_order_and_poll_format(self):
         self.assertEqual(devices("1,0"), [1, 0])
         with self.assertRaises(ValueError):

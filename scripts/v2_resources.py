@@ -61,12 +61,19 @@ def sample(output, interval, indices):
         due = time.perf_counter()
         ticks = 0
         while not stop.is_set():
-            for row in poll(indices, interval):
-                stream.write(json.dumps(row, allow_nan=False) + "\n")
-            stream.flush()
-            ticks += 1
-            if ticks == 1:
-                print(f"Recording physical GPUs {indices} to {output}", flush=True)
+            try:
+                values = poll(indices, interval)
+            except subprocess.TimeoutExpired as exc:
+                # Preserve the gap. Never substitute zero or duplicate stale readings.
+                print(f"Warning: nvidia-smi timed out after {exc.timeout}s at {time.time_ns()} ns",
+                      flush=True)
+            else:
+                for row in values:
+                    stream.write(json.dumps(row, allow_nan=False) + "\n")
+                stream.flush()
+                ticks += 1
+                if ticks == 1:
+                    print(f"Recording physical GPUs {indices} to {output}", flush=True)
             due += interval
             now = time.perf_counter()
             if due < now:  # skip missed slots; never issue catch-up bursts
