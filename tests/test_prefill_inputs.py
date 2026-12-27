@@ -80,6 +80,34 @@ class PrefillTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             obj.upload([1]*17, [0]*17, [0]*17, [0, 17], [17], np.ones((1, 4)), [])
 
+    def test_metadata_stays_aligned_across_packed_shapes(self):
+        obj = PrefillInputs(torch.zeros((16, 64), dtype=torch.int32), 1024)
+        for b in range(1, 17):
+            table = np.arange(b * 64, dtype=np.int32).reshape(b, 64)
+            for t in (1023, 1024):
+                data = np.arange(t)
+                boundaries = np.linspace(0, t, b + 1, dtype=np.int32)
+                lengths = np.diff(boundaries) + 13
+                for n in (0, 1, b):
+                    rows = (boundaries[1:1+n] - 1).tolist()
+                    ids, pos, index, (slots, qsl, cuk, bt) = obj.upload(
+                        data, data+1, data+2, boundaries, lengths, table, rows)
+                    for part in (slots, qsl, cuk, bt):
+                        self.assertEqual(part.data_ptr() % 16, 0)
+                    for actual, expected in zip((ids, pos, slots, index, qsl, cuk, bt),
+                            (data, data+1, data+2, rows, boundaries, np.cumsum([0, *lengths]), table)):
+                        np.testing.assert_array_equal(actual.numpy(), expected)
+                    self.assertLessEqual(bt.storage_offset() + bt.numel(),
+                                         6*t + 2*n + 2*(b+1) + b*64 + 8)
+
+        # At the exact capacity the three gaps can be 2, 3 and 3 words.
+        obj = PrefillInputs(torch.zeros((16, 64), dtype=torch.int32), 1023)
+        data = np.arange(1023)
+        qsl = np.linspace(0, 1023, 17, dtype=np.int32)
+        _, _, _, (_, _, _, bt) = obj.upload(data, data, data, qsl, np.diff(qsl),
+                                            np.ones((16, 64)), qsl[1:]-1)
+        self.assertEqual(bt.storage_offset() + bt.numel(), obj.packet.numel())
+
     def test_full_crossover(self):
         cfg = optimization_plans({}, {"settings": {}})
         controls = [j for key in ("inputs01", "inputs23") for j in jobs(cfg[key])]
@@ -100,6 +128,8 @@ class PrefillTests(unittest.TestCase):
                 t = np.arange(n) + i
                 table = np.arange(4, dtype=np.int32).reshape(1, 4) + i
                 ids, pos, index, rest = obj.upload(t, t+2, t+2**33, [0, n], [n+i], table, [n-1])
+                for part in rest:
+                    self.assertEqual(part.data_ptr() % 16, 0)
                 saved.append(([x.clone() for x in (ids, pos, index, *rest)],
                               [t, t+2, [n-1], t+2**33, [0, n], [0, n+i], table]))
         stream.synchronize()
