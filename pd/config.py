@@ -52,6 +52,7 @@ class PDConfig:
     cpu_high: float = 0.95
     cpu_low: float = 0.80
     prefetch_k: int = 2
+    prefetch_guard: int = 0  # D: account for the foreground head before speculative promotion
     pressure_factor: float = 1.5
     recovery_slots: int = 1  # 0 logs stalls but disables protection in C1/C/D controls
     cost_reference: int = 256
@@ -68,6 +69,9 @@ class PDConfig:
             raise ValueError("cache_event_batch must be a positive integer")
         if self.variant == "V1" and self.cache_event_batch != 1:
             raise ValueError("Cache event batching requires V2")
+        if (type(self.prefetch_guard) is not int or self.prefetch_guard not in (0, 1)
+                or (self.variant == "V1" and self.prefetch_guard)):
+            raise ValueError("prefetch_guard must be 0 or 1 and requires V2")
         if self.variant != "V1":
             object.__setattr__(self, "reserve_timing", "admission")
         if not (0 <= self.gpu_low < self.gpu_high <= 1 and 0 <= self.cpu_low < self.cpu_high <= 1):

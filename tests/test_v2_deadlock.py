@@ -1,6 +1,7 @@
 """Run V2 scheduling and lease transitions with real CPU pages, without a model."""
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import replace
 import queue
 import time
 from types import SimpleNamespace
@@ -81,6 +82,51 @@ def history(w, start, pages):
 
 
 class V2DeadlockTests(unittest.TestCase):
+    def test_guard_limits_only_speculation_for_first_staged_suffix(self):
+        w = controller("B")
+        for invalid in (2, -1, True, .5):
+            with self.assertRaisesRegex(ValueError, "prefetch_guard"):
+                replace(w.cfg, prefetch_guard=invalid)
+        history(w, 100, 2)
+        # Complete each leaf writeback before its parent becomes eligible.
+        for _ in range(2):
+            w.kv.reclaim(10)
+            w.kv.poll()
+        self.assertEqual(w.kv.num_free, 10)
+        w.cfg = replace(w.cfg, efloor_blocks=1)
+        a = enqueue(w, "staged", prompt(5000, 9))
+        w.waiting.remove("staged")
+        a["phase"] = "staged"
+        w.staged.append("staged")
+        self.assertTrue(w.kv.ensure(a["req"], 2))
+        queued = enqueue(w, "queued", prompt(100, 2))["req"]
+        self.assertEqual(w.prefetch_reserved(), 1)
+        w.cfg = replace(w.cfg, prefetch_guard=1)
+        self.assertEqual(w.prefetch_reserved(), 1 + (9 - 2))
+        self.assertEqual(w.kv.prefetch([queued], 1, reserved=w.prefetch_reserved()), 0)
+        self.assertEqual((w.kv.num_free, sum(w.kv.ref_cnt)), (8, 2))
+        w.staged.clear()
+        self.assertEqual(w.prefetch_reserved(), 1)
+        self.assertEqual(w.kv.prefetch([queued], 1, reserved=w.prefetch_reserved()), 2)
+
+    def test_guard_counts_missing_restore_pages_after_relock_without_extra_pins(self):
+        w = controller("C")
+        w.cfg = replace(w.cfg, prefetch_guard=1, efloor_blocks=1)
+        history(w, 100, 2)
+        running(w, "busy", 6)
+        job = enqueue(w, "paused", prompt(100, 5))
+        job["req"].num_computed_tokens = 5 * BLOCK
+        job["req"].token_ids.append(123)
+        w.waiting.remove("paused")
+        job["phase"] = "paused"
+        w.retracted.append("paused")
+        w.admit(time.monotonic())
+        self.assertEqual(w.prefetch_reserved(), 1 + (6 - 2))
+        self.assertEqual(sum(w.kv.ref_cnt), 6)
+        self.assertEqual(job["req"].block_ids, [])
+        w.retracted.clear()
+        self.assertEqual(w.prefetch_reserved(), 1)
+
     def test_impossible_cpu_grant_fails_and_unblocks_fifo(self):
         w = controller("B", cpu_pages=4)
         # Even an idle GPU has F=10 <= 1.5*9. No amount of waiting can
@@ -167,6 +213,7 @@ class V2DeadlockTests(unittest.TestCase):
 
     def test_recovery_drops_hidden_pins_but_waits_for_inflight_copy(self):
         w = controller("C")
+        w.cfg = replace(w.cfg, prefetch_guard=1)
         history(w, 100, 1)
         w.kv.reclaim(10)
         w.kv.poll()
@@ -183,9 +230,11 @@ class V2DeadlockTests(unittest.TestCase):
         w.admit(time.monotonic())
         self.assertEqual((sum(w.kv.ref_cnt), w.kv.pending, w.kv.num_free), (0, 1, 9))
         self.assertEqual(resume["phase"], "paused")
+        self.assertEqual(w.prefetch_reserved(), 10)
         w.kv.poll()
         w.admit(time.monotonic())
         self.assertEqual(resume["phase"], "receiving")
+        self.assertEqual(w.prefetch_reserved(), 0)
         self.assertEqual(len(resume["req"].block_ids), 10)
         self.assertEqual(w.outgoing.get_nowait()["kind"], "rebuild")
         self.assertEqual(list(w.waiting), ["waiting"])

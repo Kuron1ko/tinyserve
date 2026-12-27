@@ -174,6 +174,7 @@ class V2Decode(CacheWorker, DecodeWorker):
         self.decision = None
         self.forward_start = None
         self.recovery_id = 0
+        self.deferred_restore = None
 
     def request(self, m):
         rid = m["rid"]
@@ -530,6 +531,9 @@ class V2Decode(CacheWorker, DecodeWorker):
             return
         locked = kv.relock(req, req.num_computed_tokens)
         if not kv.ensure(req, target):
+            # This is the actual head chosen by admit, including its stall
+            # priority. Reuse relock's hit count without pinning a second time.
+            self.deferred_restore = (rid, target - locked)
             kv.free_request(req, discard=False)
             return
         job["copy_start"] = time.monotonic()
@@ -625,6 +629,7 @@ class V2Decode(CacheWorker, DecodeWorker):
         return True
 
     def admit(self, now):
+        self.deferred_restore = None
         if self.retracted or self.staged:
             self.release_provisional()
         if self.retracted:
@@ -646,6 +651,23 @@ class V2Decode(CacheWorker, DecodeWorker):
                 break
             if self.waiting and self.waiting[0] == rid:
                 self.waiting.popleft()
+
+    def prefetch_reserved(self):
+        """Budget for speculative reads only. Never pin or change admission."""
+        floor = self.cfg.efloor_blocks
+        if not self.cfg.prefetch_guard:
+            return floor
+        if self.retracted:
+            # A copy/rebuild already in progress owns its full destination.
+            if self.deferred_restore:
+                rid, need = self.deferred_restore
+                if rid in self.retracted and self.jobs[rid]["phase"] == "paused":
+                    return floor + need
+            return floor
+        if self.staged:
+            job = self.jobs[self.staged[0]]
+            return floor + max(0, job["target"] - len(job["req"].block_ids))
+        return floor
 
     def submit(self):
         batch, events = [], []
@@ -672,7 +694,7 @@ class V2Decode(CacheWorker, DecodeWorker):
                 wait_reserve=len(self.waiting), wait_expand=0, free_kv_blocks=self.kv.num_free), events)
             if self.waiting:
                 self.kv.prefetch([self.jobs[r]["req"] for r in list(self.waiting)[:self.cfg.prefetch_k]],
-                                 self.cfg.prefetch_k, reserved=self.cfg.efloor_blocks)
+                                 self.cfg.prefetch_k, reserved=self.prefetch_reserved())
 
     def control_loop(self):
         self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
