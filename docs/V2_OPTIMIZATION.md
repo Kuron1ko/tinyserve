@@ -420,6 +420,56 @@ A 跳过历史主存搬运，开关不影响它的代码路径。其 TTFT P99 �
 
 **结论。** 原页复用在预取开启和仅按需两种配置下都减少了回迁字节。63.11% 是包含大量未使用预取的历史回迁降幅。只看开启预取时的按需部分为 13.50%，关闭预取后为 15.85%。没有足够证据支持默认打开或宣称普遍降低延迟。
 
+### 先把 token 发回，下一段 ITL 会怎样
+
+这部分只重放现有原页复用日志。假设每次按需回迁过程中，实际提交 4 页后且还有页要提交，就检查一次结果。以 D 端的物理页号和分配代际匹配第一次引用及其后的 L1 发布，按请求连续申请的顺序计数，跳过预取、零字节和已经驻留的页。不能只依据 CPU 空闲页计数下降来识别回迁，共享前缀被引用时也会改变该计数。
+
+固定后续批次的提交和执行时刻，将该批的输出提前到执行线程返回后首个可用的检查点。D 端整批平移，客户端假定交付延迟不变并维持请求内顺序。第一个 token 保持原时刻。若第 i 个 token 提前 δᵢ，则新间隔为原间隔减 δᵢ 再加 δᵢ₋₁。所有间隔重新排序后计算 P99。这里的执行线程返回时刻仅表示已经记录 CUDA 完成事件，GPU 真正就绪可能更晚。
+
+| V2.0 实验 | 原页复用 | 候选批次 / 全部 | 可能覆盖的原尾部间隔 | 离开 / 新超过原 P99 门槛 | 客户端 ITL P99 变化 | D 端 ITL P99 变化 |
+|---|---|---:|---:|---:|---:|---:|
+| 预取 2，双顺序 | 关 | 60 / 22,457 | 36 / 460 | 33 / 28 | −0.16% | +0.08% |
+| 预取 2，双顺序 | 开 | 60 / 22,396 | 46 / 460 | 45 / 35 | −0.52% | −0.09% |
+| 仅按需 | 关 | 44 / 11,262 | 32 / 230 | 30 / 30 | −0.06% | +0.31% |
+| 仅按需 | 开 | 35 / 11,244 | 19 / 230 | 18 / 15 | 0.00% | 0.00% |
+
+每轮取 4,572 个间隔里最慢的 46 个。百分比在同种子内合并两个顺序后取五个种子的配对中位数。表中假定执行线程返回即可领取结果，既没有计入检查的开销，也没有假定后续计算能提前。把就绪时刻再推迟 0.5 或 1 ms，四组客户端 P99 变化的绝对值都小于 1%。如果改成每页检查，双顺序关、开分别为 −0.02%、+0.50%。原先的局部长间隔可以缩短，但后一个间隔可能重新超过门槛。不能据此推断吞吐收益或认定分批提交可以抵消 V2.0 相对 A 的 ITL P99 回退。
+
+复算时在下文两条 `compare_v2_reuse.py` 命令中加入 `--poll-pages 4`，指定新的输出文件。对照用 `--poll-pages 1`。结果位于 `versions.B0.polling.<off|on>.<0|0.5|1>`，最后一级为假设的额外就绪等待毫秒数。[计算程序](../scripts/analyze_v2_polling.py)只读已完成的日志。
+
+### V2.0 实测　D 端计算与 KV 搬运的重叠
+
+**判断。** 暂时保留原来的提交方式。实测有空档，但单个前缀连续提交期间能提前检查结果的机会很少。仅提前给客户端发出 token 还可能延长下一段 ITL。更值得排查的是同一请求持续生成时，从采样结果拷回到下一批开始的整个过程。
+
+在 2 张 RTX 4080 SUPER 上用现有 1P1D 路径，GPU 0 负责 P，GPU 1 负责 D。复用主实验的 B0、FreeInference 固定合成历史、种子 0、30 根请求/秒、预取深度 2 和同步提交线程，保持异步 CUDA 搬运。原页复用关和开各采一轮整图、一轮逐算子，共 228/228 成功。每轮 57 个请求、4,572 个 ITL，计划、输入及目标长度一致。四轮均未启用分批提交。Nsight Systems 2026.3.1 逐算子的两轮耗时为 27.76 / 27.54 秒，整图为 25.07 / 24.84 秒。两种追踪粒度相差约 11%，这里只诊断时序，不以此估算线上性能。
+
+**GPU 时间线。** 以下为逐算子结果。用 D 进程和设备过滤 CUPTI 活动。取第一个批次输入开始至最后一个批次采样结果拷回结束，剔除预热。模型计算取 Decode 流的 kernel 区间并集。历史 KV 搬运只计独立流中每页 7 MiB 的 DMA。重叠率以各类搬运自身总时间为分母，先对时间区间求交。独立列出 NCCL 接收 kernel，其持续时间可能包含通信等待。
+
+| D 端观测量 | 原页复用关 | 原页复用开 |
+|---|---:|---:|
+| 观察窗口 / 模型 kernel 并集 | 27.390 / 17.230 s | 27.178 / 17.047 s |
+| CPU → GPU 实际页数 / 与计算重叠 | 711 / 42.65% | 412 / 45.03% |
+| GPU → CPU 实际页数 / 与计算重叠 | 488 / 24.84% | 491 / 25.85% |
+| 历史 KV 双向 DMA 总时间 / 与计算重叠 | 375.55 ms / 35.33% | 281.42 ms / 34.46% |
+| 未与计算重叠的历史 KV DMA | 242.87 ms | 184.43 ms |
+| NCCL 接收 kernel 时间 / 与计算重叠 | 365.34 ms / 44.50% | 386.35 ms / 40.32% |
+| 没有活跃 Decode 请求时最长的设备空档 | 1.174 s | 1.125 s |
+
+**有任务时的空档。** 相邻两个批次包含同一请求时，取前一批采样返回的 D2H 结束至下一批元数据 H2D 开始。两端用同一 GPU 时钟。设备空档按该进程没有可见 kernel、NCCL、复制或清零活动的区间计算。一次衔接期间若有其他活动，可能留下多段空档。未观察到活动不能证明设备上其他进程也空闲。
+
+| 持续生成时 | 关 | 开 |
+|---|---:|---:|
+| 批次衔接次数 / 总耗时 | 2,125 / 2.767 s | 2,090 / 2.556 s |
+| 衔接 P50 / P99 | 0.925 / 6.627 ms | 0.856 / 5.581 ms |
+| 其中有历史 KV DMA 的时间 | 136.92 ms | 97.43 ms |
+| 其中无上述 GPU 活动的累计时间 | 2.525 s | 2.375 s |
+| 单段空档 P99 / 最大值 | 3.55 / 8.08 ms | 4.22 / 5.57 ms |
+| 每 4 页检查的候选批次 / 其检查窗口与空档的交集 | 9 / 20.95 ms | 5 / 14.99 ms |
+
+每 64 批采集 NVTX 时间标记并分段插值，将 D 端事件映射到设备时间轴。同一前缀每第 4 个实际提交且后续仍有页待提交时，若采样拷回和执行线程返回都已经发生，取第一处满足条件的引用记录到首次处理该批结果的区间。窗口内的空档约占持续生成空档的 **0.83% / 0.63%**，整图复核为 **1.24% / 0.80%**。这些是估算的时间交集，未记录完成事件何时可查询成功，也未模拟控制线程切换成本。
+
+还有一段更普遍的等待。从调度线程提交下一批到执行线程开始，再到元数据首笔 DMA 启动，逐算子记录中两段合计平均约 0.60 / 0.55 ms，贯穿 2,000 多次衔接。这里包括线程交接、输入准备和设备排队，仍需分段确认，不能直接把整段计作可节省的时间。
+
 ## 复算入口
 
 ### 从冻结数据重建
@@ -515,6 +565,53 @@ python scripts/compare_v2_reuse.py --demand "$o/demand01" "$o/demand23" \
 ```
 
 `--demand` 核对实际的先后顺序和配置，拒绝有预取完成事件的回放。报告按关、开排列，不跨组拼接种子。两种模式都输出 `versions.<版本>.request_summary`。其中 `on_grants_using_reattached` 按实际执行次数统计，`used_reattached_page` 按种子和请求 ID 去重，`endpoints_using_reattached` 只计参与该轮客户端 P99 插值的请求。每个种子内的 `grants` 记录各请求 TTFT、D 命中的 L1/L2 页数和其中直接使用的原页数。
+
+### 采集并复算 D 端 CUDA 重叠
+
+在准备好冻结数据、SLO 和权重的 Linux 仓库根目录运行。插桩只放进临时副本。使用本机 Nsight Systems 和空闲的 0、1 号卡，四轮串行。每个进程只回放一轮。
+
+```bash
+set -euo pipefail
+source .venv/bin/activate
+root=$PWD
+out=$(mktemp -d "$root/artifacts/overlap.XXXXXX")
+mkdir "$out/src"
+git archive HEAD -- '*.py' scripts/v2_overlap.patch | tar -x -C "$out/src"
+cd "$out/src"
+patch -p1 < scripts/v2_overlap.patch
+ln -s "$root/models" models
+mkdir artifacts
+ln -s "$root/artifacts/frozen" artifacts/frozen
+ln -s "$root/artifacts/lab" artifacts/lab
+python scripts/v2_plans.py
+python - <<'PY'
+from pathlib import Path
+from scripts.v2_plans import optimization_plans
+import json
+limited = json.loads(Path("artifacts/plans/limited.json").read_bytes())
+configs = optimization_plans({}, limited)
+for arm, source in (("off", "reuseoff01"), ("on", "reuse01")):
+    cfg = configs[source]
+    cfg["suites"][0].update(variants=["B0"], seeds=[0])
+    cfg["url"] = "http://127.0.0.1:18643"
+    Path(f"{arm}.json").write_text(json.dumps(cfg))
+PY
+export CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH=. HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+for level in graph node; do
+  for arm in off on; do
+    tag="$out/$arm-$level"
+    nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+      --cuda-graph-trace="$level" --capture-range=cudaProfilerApi \
+      --capture-range-end=stop --export=sqlite -o "$tag" \
+      python scripts/v2_series.py --config "$arm.json" --root "$tag" --devices 0,1
+    python scripts/analyze_v2_overlap.py "$tag.sqlite" "$tag/gpu/s0/B0/attempt_001" \
+      --device 1 --timeline --output "$tag-stats.json"
+  done
+done
+echo "$out"
+```
+
+[插桩补丁](../scripts/v2_overlap.patch)在 D 端完成重置后开始采集，模型和调度代码保持原样。[分析脚本](../scripts/analyze_v2_overlap.py)按进程、设备、流和页大小筛选活动，检查每批输入输出拷贝及历史页搬运方向与日志是否匹配。节点级数据库含数百万个 kernel，建议留出数 GiB 内存。报告中 `activity.history_dma` 给出双向历史 KV 传输的时间交集，`continuing` 和 `idle_continuing` 分别对应持续生成时的批次衔接与其中的无活动区间，`poll4` 表示每 4 页检查的估计覆盖范围。
 
 ### 核对输出和时序
 
