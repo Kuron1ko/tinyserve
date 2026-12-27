@@ -1,16 +1,19 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from pd.agentic import digest, encode, token_digest
-from scripts.compare_v2_trials import compare
+from scripts.compare_v2_trials import compare, main
 from scripts.run_v2_matrix import jobs, location, read
 
 
-def make_matrix(root, suites, variant="C", devices="0,1", output=1, workload="data", slo=None, length=256):
-    config = dict(suites=[dict(name=name, variants=[variant], seeds=[seed],
-                               settings=dict(recovery_wait_weight=weight))
-                          for name, seed, weight in suites])
+def make_matrix(root, suites, variant="C", devices="0,1", output=1, workload="data", slo=None, length=256,
+                duration=1, rate=30, service=None):
+    url = f"http://127.0.0.1:811{devices[0]}"
+    config = dict(url=url, rate=rate, suites=[
+        dict(name=name, variants=[variant], seeds=[seed], settings=dict(recovery_wait_weight=weight))
+        for name, seed, weight in suites])
     server = root / "servers" / "1"
     server.mkdir(parents=True)
     (server / "command.json").write_bytes(encode(dict(devices=devices)))
@@ -18,22 +21,24 @@ def make_matrix(root, suites, variant="C", devices="0,1", output=1, workload="da
     for job in jobs(config):
         p = location(root, job) / "attempt_001"
         p.mkdir(parents=True)
-        entry = dict(client_id="client", prompt_tokens=length, input_sha256="x", requested_output_tokens=2)
+        entry = dict(client_id="client", prompt_tokens=length, input_sha256="x", requested_output_tokens=2,
+                     root_arrival_s=job["seed"] / 10)
         plan = dict(header={"seed": job["seed"]}, entries=[entry])
-        summary = dict(duration_s=1, requests=1, failed=0, plan_sha256=digest(encode([plan["header"], [entry]])))
+        summary = dict(duration_s=duration, requests=1, failed=0, plan_sha256=digest(encode([plan["header"], [entry]])))
         report = dict(summary, succeeded=1, plan_complete=True, workload=dict(data_sha256=workload),
-                      config=dict(seed=job["seed"]), slo=slo)
+                      config=dict(seed=job["seed"], url=url, rate=rate), slo=slo)
         tokens = [output, 2]
         row = dict(entry, request_id="r", ok=True, token_times_s=[.05, .1], output_token_ids=tokens,
                    output_sha256=token_digest(tokens))
-        trace = [dict(kind="config", config=job["reset"]), dict(kind="request", client_id="client", rid="r")]
+        settings = {**job["reset"], **(service or {})}
+        trace = [dict(kind="config", config=settings), dict(kind="request", client_id="client", rid="r")]
         for i, event in enumerate(("pause", "resume", "progress")):
             trace.append(dict(kind="stall", rid="r", stall_event=event, stall_since=1, time=1+i*3,
                               stall_ms=i*3000, was_protected=i > 0, over_threshold=i > 0,
                               resume_result="progress" if i == 2 else None))
         for filename, obj in [("results.summary.json", report), ("results.plan.json", plan),
                               ("results.jsonl", row), ("run.json", dict(job, **summary, status="ok")),
-                              ("reset.json", dict(status="ok", config=job["reset"]))]:
+                              ("reset.json", dict(status="ok", config=settings))]:
             (p / filename).write_bytes(encode(obj))
         (p / "events.jsonl").write_bytes(b"\n".join(map(encode, trace)))
     return p
@@ -77,6 +82,41 @@ class TrialTests(unittest.TestCase):
             make_matrix(path, **{"suites": self.suites, key: value})
             with self.subTest(change=key), self.assertRaises(ValueError):
                 compare(self.before, path, "gpu")
+
+    def test_repeatable_cli_pools_seed_changes_and_records_device_pairs(self):
+        after, output = self.root / "after", self.root / "report.json"
+        make_matrix(after, [("gpu", 0, 1)], duration=2)
+        args = [str(self.before), str(after), "--suite", "gpu", "--output", str(output),
+                "--allow-setting", "recovery_wait_weight"]
+        for seed, cards, left, right in [(1, "2,3", .5, .25), (2, "0,1", 2, 1.6)]:
+            a, b = self.root / f"base{seed}", self.root / f"after{seed}"
+            make_matrix(a, [("gpu", seed, 0)], devices=cards, duration=left)
+            make_matrix(b, [("gpu", seed, 1)], devices=cards, duration=right, output=seed)
+            args.extend(["--also-pair", str(a), str(b)])
+        with patch("builtins.print"):
+            main(args)
+        result = read(output)
+        self.assertEqual([(p["devices"], p["seeds"]) for p in result["pairs"]],
+                         [("0,1", [0]), ("2,3", [1]), ("0,1", [2])])
+        row = result["versions"]["C"]
+        self.assertEqual((row["greedy_matches"], row["greedy_total"]), (2, 3))
+        self.assertEqual(row["pauses"], [3, 3])
+        metric = row["metrics"]["output_tokens_per_s"]
+        self.assertEqual((metric["paired_pct"], metric["improved"], metric["n"]), (25, 2, 3))
+
+    def test_reject_incompatible_extra_pairs(self):
+        after = self.root / "after"
+        make_matrix(after, [("gpu", 0, 1)])
+        for index, (shared, changed) in enumerate([
+                (dict(seed=0), {}), (dict(variant="D"), {}), (dict(workload="other"), {}),
+                (dict(slo={"ttft": 100}), {}), (dict(length=257), {}), (dict(rate=5), {}),
+                (dict(service={"cpu_pages": 72}), {}), ({}, dict(weight=2)), ({}, dict(devices="1,0"))]):
+            a, b = self.root / f"a{index}", self.root / f"b{index}"
+            seed, weight = shared.pop("seed", 1), changed.pop("weight", 1)
+            make_matrix(a, [("gpu", seed, 0)], **shared)
+            make_matrix(b, [("gpu", seed, weight)], **shared, **changed)
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                compare(self.before, after, "gpu", allow=["recovery_wait_weight"], also_pairs=[(a, b)])
 
     def test_validate_prompt_length_and_saved_greedy_ids(self):
         for key, value in [("prompt_tokens", 257), ("output_token_ids", [3, 4])]:
