@@ -11,6 +11,9 @@ The failed inequality measures a lower bound, not the cost of transferring KV.
 Within those intervals owner_pressure counts distinct page-ms. Decode spans
 the first runner_start to the final token, including gaps between GPU calls.
 decode_only_blocked_ms counts time when those owners alone prevent admission.
+queue_page_blocked_ms counts time behind another waiter when the same
+optimistic test also rejects this waiter. queue_room_ms passes without sharing,
+but may still require eviction. Neither metric predicts a revised schedule.
 """
 from __future__ import annotations
 
@@ -145,6 +148,7 @@ def analyze(events, clients, cfg):
 
     fifo, leases = deque(), defaultdict(set)
     behind, blocked = defaultdict(Counter), defaultdict(Counter)
+    queue_blocked, queue_room = Counter(), Counter()
     pressure = defaultdict(Counter)
     last = 0.
     for e in timeline:
@@ -155,13 +159,22 @@ def analyze(events, clients, cfg):
         duration = (t - begin) * 1000
         if fifo and duration:
             head = fifo[0]
-            for waiter in fifo:
-                if waiter != head:
-                    behind[waiter][labels[head]] += duration
             # Ignore the head's own provisional pins. Multiple live requests
             # can reference the same (physical page, allocation generation).
             others = {q: pages for q, pages in leases.items() if q != head and pages}
             used = len(set().union(*others.values()))
+            # A later waiter cannot have pins in the direct FIFO. Ignore the
+            # head's provisional pins in its favour too. Test each candidate
+            # separately, never assume all the candidates could run at once.
+            for waiter in fifo:
+                if waiter != head:
+                    behind[waiter][labels[head]] += duration
+                    gap = cap - used - target[waiter] - floor
+                    if gap > 0:
+                        queue_room[waiter] += duration
+                    elif all(shared_upper_bound(keys[waiter], keys[q], len(pages)) <= -gap
+                             for q, pages in others.items()):
+                        queue_blocked[waiter] += duration
             shares = {q: shared_upper_bound(keys[head], keys[q], len(pages))
                       for q, pages in others.items()}
             share = max(shares.values(), default=0)
@@ -208,6 +221,7 @@ def analyze(events, clients, cfg):
                          ttft_ms=client["token_times_s"][0] * 1000,
                          to_d_ms=(ts["wait"] - ts["arrival"]) * 1000,
                          queue_ms=queue, head_ms=max(0., reserve - queue),
+                         queue_page_blocked_ms=queue_blocked[rid], queue_room_ms=queue_room[rid],
                          head_page_blocked_ms=sum(blocked[rid].values()),
                          owner_pressure=_pressure(pressure[rid]),
                          top_occupancy=top, queued_behind_ms=dict(behind[rid]),

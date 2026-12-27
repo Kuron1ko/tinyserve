@@ -102,6 +102,21 @@ class FifoPressureTests(unittest.TestCase):
         self.assertAlmostEqual(result["ttft_p99_ms"], 4970)
         self.assertEqual([r["client_id"] for r in result["tail"]], ["c", "d"])
 
+    def test_waiters_use_their_own_target_and_sharing_without_provisional_pins(self):
+        events, clients = fixture()
+
+        def waiting():
+            d = next(r for r in measure(events, clients)["by_head"] if r["client_id"] == "d")
+            return d["queue_ms"], d["queue_page_blocked_ms"], d["queue_room_ms"]
+
+        # Until t=5 three pinned pages remain, then two. The provisional
+        # fourth page held by the head is optimistically excluded throughout.
+        self.assertEqual(waiting(), (2000, 0, 2000))
+        next(e for e in events if e["kind"] == "reserve_decision" and e["rid"] == "d")["x"] = 1
+        self.assertEqual(waiting(), (2000, 1000, 1000))
+        next(e for e in events if e["kind"] == "cache_lookup" and e["rid"] == "d")["keys"] = ["shared"]
+        self.assertEqual(waiting(), (2000, 0, 1000))
+
     def test_shared_prefix_and_unknown_generated_suffix_are_credited(self):
         events, clients = fixture()
         next(e for e in events if e["kind"] == "cache_lookup" and e["rid"] == "c")["keys"] = ["shared"]
