@@ -145,6 +145,19 @@ class RadixKV:
         """
         return self._epoch, self._lease_epoch, self._drain[1]
 
+    def touch_refused_prefix(self, epoch, pages):
+        """Replay LRU touches only for a known, unchanged all-L1 lookup.
+
+        The first provisional lookup already observed the session and added
+        its membership. No references are retained between attempts.
+        """
+        if epoch != self.admission_epoch:
+            return False
+        now = self._clock()
+        for page in pages:
+            self._owner[page].used = now
+        return True
+
     @property
     def host_free(self):
         return self._host.free
@@ -516,7 +529,19 @@ class RadixKV:
         lease = getattr(req, "_v2_lease", None)
         if lease is None or lease.waiting is None:
             lease = req._v2_lease = _Lease(session=session, waiting=[])
-            self._extend(req, lease, max(count, req.prompt_len // self.block_size))
+            end = max(count, req.prompt_len // self.block_size)
+            # Only the chained metadata is invariant across a deferred grant.
+            # Rewalk the actual radix tree and check the full token values on
+            # every retry. Never reuse a physical page based on a digest.
+            cached = getattr(req, "_v2_lookup_keys", None) if provisional else None
+            if (cached is not None and cached[0] == self._root.key and len(cached[2]) == end
+                    and cached[1] == req.token_ids[:end * self.block_size]):
+                lease.keys = cached[2].copy()
+            else:
+                self._extend(req, lease, end)
+                if provisional and end:
+                    req._v2_lookup_keys = (self._root.key, req.token_ids[:end * self.block_size],
+                                           lease.keys.copy())
             now = self._clock() if now is None else now
             self._observe(req, session, now, lease.keys)
             for node, level in self._prefix(req, count, "demand"):
@@ -538,6 +563,7 @@ class RadixKV:
     def confirm(self, req, count=None):
         """Account a provisional prefix only when it becomes a usable grant."""
         lease = req._v2_lease
+        req._v2_lookup_keys = None
         if count is None:
             count = self._limit(req, None)
         l1, l2 = lease.levels.count(1), lease.levels.count(2)

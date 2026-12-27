@@ -210,6 +210,14 @@ class V2Decode(CacheWorker, DecodeWorker):
             if job["refused_at"] == kv.admission_epoch:
                 return False
             del job["refused_at"]
+        if "guard_refusal" in job:
+            # The guard alone rules out CPU placement even if every other
+            # staging pin disappears. Recheck competition independently:
+            # cancellation need not change residency or page references.
+            if (any(j is not job and j["phase"] != "waiting" for j in self.jobs.values())
+                    and kv.touch_refused_prefix(*job["guard_refusal"])):
+                return False
+            del job["guard_refusal"]
         start = time.monotonic(), time.thread_time()
         if job["hit"] is None:
             hit = kv.acquire(req, session=job["session"], provisional=True)
@@ -238,7 +246,14 @@ class V2Decode(CacheWorker, DecodeWorker):
                     and not contested and not kv.pending):
                 self.fail(rid, "staging_too_large")
                 return True
-            if (pins + guard > kv.total and contested) or not kv.claim_host(missing):
+            if pins + guard > kv.total and contested:
+                if not restored and locked + guard > kv.total:
+                    pages = tuple(req.block_ids)
+                    self.defer(job)
+                    job["guard_refusal"] = kv.admission_epoch, pages
+                    return False
+                return self.defer(job)
+            if not kv.claim_host(missing):
                 return self.defer(job)
             job["cpu_pages"] = missing
             self.event("stage_pages", rid, delta=missing)
@@ -278,6 +293,7 @@ class V2Decode(CacheWorker, DecodeWorker):
             self.kv.abort_lookup(head["req"])
             head["hit"] = None
             head.pop("refused_at", None)
+            head.pop("guard_refusal", None)
 
     def message(self, m):
         kind, wire = m["kind"], m.get("rid")

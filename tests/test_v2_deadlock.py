@@ -127,6 +127,78 @@ class V2DeadlockTests(unittest.TestCase):
         w.retracted.clear()
         self.assertEqual(w.prefetch_reserved(), 1)
 
+    def test_cpu_guard_refusal_refreshes_lru_without_repinning(self):
+        for variant in ("B", "C1", "C", "D"):
+            with self.subTest(variant=variant):
+                w = controller(variant)
+                history(w, 100, 4)
+                running(w, "busy", 4)
+                job = enqueue(w, "head", prompt(100, 7))
+                before = w.kv.ref_cnt.copy()
+                now = time.monotonic()
+                with patch.object(w.kv, "_clock", return_value=now) as clock:
+                    w.admit(now)
+                    pages = [e["page"] for e in w.results.queue if e.get("rid") == "head"
+                             and e["kind"] == "cache_ref" and e["action"] == "hit"]
+                    self.assertEqual(len(set(pages)), 4)
+                    for tick in (now + 1, now + 2, now + 3):
+                        clock.return_value = tick
+                        w.admit(tick)
+                        self.assertEqual([w.kv._owner[p].used for p in pages], [tick] * 4)
+                        self.assertEqual(w.kv.ref_cnt, before)
+                        self.assertFalse(job["req"].block_ids)
+                        self.assertEqual(list(w.waiting), ["head"])
+                events = [e for e in w.results.queue if e.get("rid") == "head"]
+                self.assertEqual([e["action"] for e in events if e["kind"] == "cache_ref"],
+                                 ["hit"] * 4 + ["release"] * 4)
+                self.assertFalse(any(e["kind"] in ("cache_lookup", "stage_pages") for e in events))
+                self.assertEqual(w.kv.host_free, 50)
+
+    def test_cpu_guard_rechecks_after_unpinned_competitor_is_cancelled(self):
+        w = controller("B")
+        w.cfg = replace(w.cfg, pressure_factor=2.0)
+        history(w, 100, 4)
+        # This CPU landing has no prefix, so cancelling it changes contention
+        # without releasing any GPU references or moving any cache entries.
+        other = enqueue(w, "other", prompt(5000, 7))
+        w.admit(time.monotonic())
+        self.assertEqual(w.outgoing.get_nowait()["layer"], "cpu")
+        self.assertFalse(other["req"].block_ids)
+        job = enqueue(w, "head", prompt(100, 7))
+        for _ in range(2):
+            w.admit(time.monotonic())
+        self.assertEqual(list(w.waiting), ["head"])
+        self.assertEqual(w.kv.host_free, 43)
+        w.message(dict(kind="cancel", rid="other"))
+        w.admit(time.monotonic())
+        grant = w.outgoing.get_nowait()
+        self.assertEqual((grant["rid"], grant["layer"], grant["matched"]), ("head", "cpu", 4 * BLOCK))
+        self.assertEqual(len(job["req"].block_ids), 4)
+        self.assertEqual(w.kv.host_free, 47)
+        self.assertFalse(w.waiting)
+
+    def test_cpu_guard_rechecks_gpu_placement_while_still_contested(self):
+        w = controller("B")
+        history(w, 100, 4)
+        running(w, "stay", 1)
+        running(w, "leave", 3)
+        job = enqueue(w, "head", prompt(100, 7))
+        for _ in range(2):
+            w.admit(time.monotonic())
+        self.assertEqual(list(w.waiting), ["head"])
+        # Free capacity after locking the prefix rises from 2 to 5, crossing
+        # the GPU placement threshold (1.5 * 3) despite another active job.
+        w.remove("leave")
+        w.admit(time.monotonic())
+        grant = w.outgoing.get_nowait()
+        self.assertEqual((grant["rid"], grant["layer"], grant["matched"]), ("head", "gpu", 4 * BLOCK))
+        self.assertEqual(len(job["req"].block_ids), 7)
+        self.assertEqual(sum(w.kv.ref_cnt), 8)
+        self.assertEqual(w.kv.host_free, 50)
+        self.assertFalse(w.waiting)
+        lookups = [e for e in w.results.queue if e.get("rid") == "head" and e["kind"] == "cache_lookup"]
+        self.assertEqual([(e["l1_pages"], e["l2_pages"]) for e in lookups], [(4, 0)])
+
     def test_impossible_cpu_grant_fails_and_unblocks_fifo(self):
         w = controller("B", cpu_pages=4)
         # Even an idle GPU has F=10 <= 1.5*9. No amount of waiting can

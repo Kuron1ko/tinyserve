@@ -47,6 +47,31 @@ class CacheTest(unittest.TestCase):
     def _events(self, kind):
         return [e for e in self.events if e["kind"] == kind]
 
+    def test_provisional_retry_only_caches_exact_input_hashes(self):
+        kv = self.make()
+        a = req()
+        self.assertEqual(kv.acquire(a, provisional=True), (0, 0))
+        keys = a._v2_lease.keys.copy()
+        kv.abort_lookup(a)
+        # A competing grant may publish pages while the admission waits.
+        other = req("other")
+        self.write(kv, other)
+        kv.free_request(other)
+        self.assertEqual(kv.acquire(a, provisional=True), (2, 0))
+        self.assertEqual(a._v2_lease.keys, keys)
+        kv.abort_lookup(a)
+        a.token_ids[3] += 1
+        self.assertEqual(kv.acquire(a, provisional=True), (1, 0))
+        self.assertEqual(a._v2_lease.keys[0], keys[0])
+        self.assertNotEqual(a._v2_lease.keys[1], keys[1])
+        changed = a._v2_lease.keys.copy()
+        kv.abort_lookup(a)
+        other_kv = self.make(namespace="another")
+        self.assertEqual(other_kv.acquire(a, provisional=True), (0, 0))
+        self.assertNotEqual(a._v2_lease.keys, changed)
+        other_kv.confirm(a)
+        self.assertIsNone(a._v2_lookup_keys)
+
     def test_move_timings_separate_allocation_enqueue_and_poll(self):
         kv = self.make(cpu_pages=4, pages=4)
         a = req(tokens=(1, 2))
