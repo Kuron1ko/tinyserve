@@ -164,6 +164,18 @@ def validate(case, inputs):
         if pos != len(ids):
             raise ValueError("Incomplete prefill")
         old = ids
+    seen = set()
+    for page, source in case.get("decode_sources", ()):
+        if (type(page) is not int or not 0 <= page < case.get("substituted_d_pages", 0)
+                or page in seen or type(source) is not int or not 0 <= source < len(case["turns"])-1
+                or not case["decode"]):
+            raise ValueError("Invalid resident D source")
+        seen.add(page)
+        producer = case["turns"][source]
+        end = (page + 1) * PAGE
+        if (producer["cached"] >= end or end > len(old)
+                or inputs[producer["digest"]][:end] != old[:end]):
+            raise ValueError("D page does not match the producer's computed prefix")
     for i, batch in enumerate(case["decode"]):
         (start, source), = [(s, prev) for active, s, prev in batch if active]
         if start != len(old) + i or (i and (source is None or not case["decode"][i-1][source][0])):
@@ -215,6 +227,8 @@ def replay(runner, inputs, case, mode):
     for turn in case["turns"]:
         for page, src in enumerate(turn.get("source_turns", ())):
             needed[src].add(page)
+    for page, src in case.get("decode_sources", ()):
+        needed[src].add(page)
     saved = {}
     for i, turn in enumerate(case["turns"]):
         current = Request("current", inputs[turn["digest"]], params)
@@ -230,6 +244,11 @@ def replay(runner, inputs, case, mode):
         index = finished.index(True)
     tokens, logits = [samples[index]], [scores[index]]
     prompt_digest = kv(current.prompt_len)
+    # A concurrent publisher can win on D only. Never substitute its page
+    # before the final prefill, which consumed P's own copy.
+    for page, src in case.get("decode_sources", ()):
+        for cache, data in zip(caches, saved[src, page]):
+            cache[:, page+1].copy_(data)
     prior = None
     for rows in case["decode"]:
         # New filler peers do not have GPU predecessors. Give them token 1.
@@ -298,7 +317,7 @@ def headroom_cases(roots, *, recency=False):
 
 
 def export_plan(path, cases):
-    shapes = {name: {k: c[k] for k in ("turns", "decode", "substituted_d_pages") if k in c}
+    shapes = {name: {k: c[k] for k in ("turns", "decode", "substituted_d_pages", "decode_sources") if k in c}
               for name, c in cases.items()}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(shapes, separators=(",", ":")), encoding="utf-8")
