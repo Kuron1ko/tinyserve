@@ -91,6 +91,9 @@ def plans(frozen):
         files[f"artifacts/plans/ropeGrowth{suffix}.json"] = dict(
             trial, url=f"http://127.0.0.1:204{suffix}", fused_rope=1,
             suites=relock_group + trial["suites"])
+        files[f"artifacts/plans/rmsGrowth{suffix}.json"] = dict(
+            files[f"artifacts/plans/ropeGrowth{suffix}.json"], url=f"http://127.0.0.1:210{suffix}",
+            fused_rms=1)
     for label, port, indices in (("confirm01", 8110, (0, 1, 4)), ("confirm23", 8111, (2, 3))):
         more = [dict(suites[i], variants=["C", "B"], seeds=[1, 2, 3, 4]) for i in indices]
         files[f"artifacts/plans/{label}.json"] = dict(base, url=f"http://127.0.0.1:{port}", suites=more)

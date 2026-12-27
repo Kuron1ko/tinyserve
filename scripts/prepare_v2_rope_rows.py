@@ -1,6 +1,8 @@
-"""Replay both recorded shapes through the first differing RoPE or L2 LRU greedy token.
+"""Replay both recorded shapes through the first differing RoPE, RMSNorm or L2 LRU greedy token.
 
 Local: prepare_v2_rope_rows.py ropeOff01 ropeOn01 --also-pair ropeOff23 ropeOn23
+       --export-plan shapes.json --export-expected expected.json
+   or: prepare_v2_rope_rows.py --rms rmsOff01 rmsOn01 --also-pair rmsOff23 rmsOn23
        --export-plan shapes.json --export-expected expected.json
    or: prepare_v2_rope_rows.py lru01 --l2-lru --export-plan shapes.json --export-expected expected.json
 GPU:   prepare_v2_rope_rows.py --plan shapes.json --output replay.json
@@ -14,6 +16,7 @@ import argparse
 import contextlib
 import json
 from pathlib import Path
+import re
 import sys
 
 if not __package__:
@@ -24,14 +27,18 @@ from scripts.compare_v2_trials import compare
 from scripts.run_v2_matrix import read
 
 
-def _check_shape(cfg):
+def _check_shape(cfg, *, rms=False):
+    if rms and cfg.get("fused_rope") != 1:
+        raise ValueError("RMSNorm replay requires fused_rope=1 in both arms")
+    if not rms and cfg.get("fused_rms", 0) != 0:
+        raise ValueError("RoPE and L2 LRU replay require fused_rms=0")
     if (cfg["input_staging"] != "prefill" or cfg["attention_backend"] != "triton_split_decode"
             or cfg["decode_execution"] != "graph" or not cfg["overlap_schedule"] or cfg["block_size"] != rows.PAGE
             or (cfg["max_num_seqs"], cfg["max_model_len"], cfg["max_batched_tokens"]) != (16, 16384, 1024)):
         raise ValueError("Expected the audited graph and input settings")
 
 
-def _add_rows(cases, version, seed, folders, mismatches, *, l2_lru=False):
+def _add_rows(cases, version, seed, folders, mismatches, *, l2_lru=False, rms=False):
     if not mismatches:
         return
     left, right = [{r["client_id"]: r for r in map(json.loads, (p / "results.jsonl").read_bytes().splitlines())}
@@ -45,9 +52,11 @@ def _add_rows(cases, version, seed, folders, mismatches, *, l2_lru=False):
         prefix = client.rsplit("-", 1)[0]
         for folder, arm, tokens in zip(folders, ("off", "on"), (old, new)):
             base = f"{version}/s{seed}/{prefix[:6]}-{a['turn']}"
-            # The final path component always denotes the recorded RoPE operator.
+            # The last component denotes the observed state of the tested kernel.
             # LRU changes only the eviction policy. Both sides ran fused RoPE.
             name = f"l2_lru/{base}/lru_{arm}/on" if l2_lru else f"{base}/{arm}"
+            if rms:
+                name = "fused_rms/" + name
             case = rows.trace(folder, prefix, a["turn"], step, shared_source=True, substitute_prefix=True)
             if name in cases or case["expected"] != tokens[:step+1]:
                 raise ValueError(f"Ambiguous request in {name}")
@@ -66,22 +75,37 @@ def collect_lru(root):
     return cases
 
 
-def collect(pairs):
-    trial = compare(*pairs[0], "gpu", allow=["fused_rope"], also_pairs=pairs[1:])
+def collect(pairs, *, rms=False):
+    switch = "fused_rms" if rms else "fused_rope"
+    if rms:
+        for pair in pairs:
+            for arm, root in enumerate(pair):
+                cfg = read(root / "matrix.json")
+                if cfg.get("fused_rope") != 1 or cfg.get("fused_rms") != arm:
+                    raise ValueError("Expected fused_rope=1 and explicit fused_rms off/on matrices")
+    trial = compare(*pairs[0], "gpu", allow=[switch], also_pairs=pairs[1:])
     sources = {seed: pair["roots"] for pair in trial.get("pairs", []) for seed in pair["seeds"]}
     cases = {}
     for version, item in trial["versions"].items():
-        if item["changes"] != {"fused_rope": [0, 1]}:
-            raise ValueError("Expected matched RoPE off/on runs")
-        _check_shape(item["settings"][0])
+        if item["changes"] != {switch: [0, 1]}:
+            raise ValueError(f"Expected matched {switch} off/on runs")
+        _check_shape(item["settings"][0], rms=rms)
         for seed, pair in item["seeds"].items():
             folders = [Path(root) / pair[side]["directory"]
                        for root, side in zip(sources.get(seed, pairs[0]), ("before", "after"))]
-            _add_rows(cases, version, seed, folders, pair["mismatches"])
+            _add_rows(cases, version, seed, folders, pair["mismatches"], rms=rms)
     return cases
 
 
 def mode(cases):
+    if any(name.startswith("fused_rms/") for name in cases):
+        for name in cases:
+            if not re.fullmatch(r"fused_rms/(?:A|B0|B|C1|C|D)/s-?\d+/[\w-]{1,6}-\d+/(?:off|on)", name):
+                raise ValueError("Invalid or mixed RMSNorm sample labels")
+            base, arm = name.rsplit("/", 1)
+            if base + ("/on" if arm == "off" else "/off") not in cases:
+                raise ValueError(f"Missing RMSNorm counterpart for {name}")
+        return "fused_rms"
     if any(name.startswith("l2_lru/") for name in cases):
         if not all(name.startswith("l2_lru/D/") and name.endswith(("/lru_off/on", "/lru_on/on"))
                    for name in cases):
@@ -91,6 +115,7 @@ def mode(cases):
 
 
 def verify(cases, model, workload):
+    source = mode(cases)
     import torch
     from scripts.check_v2_rope import select
     from serve import Config, ModelRunner
@@ -106,7 +131,10 @@ def verify(cases, model, workload):
                                     max_num_batched_tokens=1024, gpu_memory_utilization=.8))
         runner.allocate_kv_cache()
         for fused, arm in enumerate(("off", "on")):
-            select(runner, bool(fused), {})
+            if source == "fused_rms":
+                select(runner, bool(fused), {}, rms=True)
+            else:
+                select(runner, bool(fused), {})
             if any(c["decode"] for c in cases.values()):
                 runner.capture_cuda_graphs()
             for name, case in cases.items():
@@ -114,7 +142,7 @@ def verify(cases, model, workload):
                 report[name][arm] = rows.replay(runner, inputs, case, "prefill")
                 if runner.decode_graph_replays - start != len(case["decode"]):
                     raise RuntimeError(f"Missing D graph replay in {name}/{arm}")
-    return dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, mode=mode(cases), cases=report)
+    return dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, mode=source, cases=report)
 
 
 def summarize(report, expected=None):
@@ -122,11 +150,17 @@ def summarize(report, expected=None):
     if not cases or (expected is not None and cases.keys() != expected.keys()):
         raise ValueError("Missing cases or unexpected request labels")
     source = mode(cases)
-    if report.get("mode", source) != source:
+    if report.get("mode", source) != source or (source == "fused_rms" and "mode" not in report):
         raise ValueError("Replay mode does not match sample labels")
     result = dict(mode=source, shapes=len(cases), substituted=sum(bool(c["substituted_d_pages"]) for c in cases.values()),
                   operator_mismatches=[name for name, c in cases.items() if c["off"] != c["on"]])
     if expected is not None:
+        if source == "fused_rms":
+            for name in cases:
+                if name.endswith("/off"):
+                    a, b = expected[name], expected[name.removesuffix("off") + "on"]
+                    if not a or not b or a[:-1] != b[:-1] or a[-1] == b[-1]:
+                        raise ValueError(f"Expected samples must stop at the first divergence for {name}")
         result["unreproduced"] = [name for name, c in cases.items()
                                    if c[name.rsplit("/", 1)[1]]["tokens"] != expected[name]]
     return result
@@ -140,7 +174,9 @@ def save(path, data):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("roots", nargs="*", type=Path)
-    p.add_argument("--l2-lru", action="store_true", help="Export only the D off/on disagreements in one lru matrix")
+    switches = p.add_mutually_exclusive_group()
+    switches.add_argument("--l2-lru", action="store_true", help="Export only D off/on disagreements in one lru matrix")
+    switches.add_argument("--rms", action="store_true", help="Toggle RMSNorm with RoPE fused in both arms")
     p.add_argument("--also-pair", type=Path, nargs=2, action="append", default=[])
     for flag in ("export-plan", "export-expected", "plan", "output", "report", "expected"):
         p.add_argument("--" + flag, type=Path)
@@ -157,7 +193,7 @@ def main(argv=None):
         else:
             if len(args.roots) != 2:
                 p.error("Provide OFF ON and --export-plan")
-            cases = collect([args.roots, *args.also_pair])
+            cases = collect([args.roots, *args.also_pair], rms=args.rms)
         rows.export_plan(args.export_plan, cases)
         if args.export_expected:
             save(args.export_expected, {k: v["expected"] for k, v in cases.items()})
@@ -169,11 +205,15 @@ def main(argv=None):
         cases = read(args.plan)
         if not cases:
             p.error("No differing requests to replay")
+        if args.rms and mode(cases) != "fused_rms":
+            p.error("--rms requires an RMSNorm plan")
         report = verify(cases, args.model, args.workload)
         save(args.output, report)
     else:
         p.error("Provide --report or --plan with a local model and --output")
     summary = summarize(report, read(args.expected) if args.expected else None)
+    if args.rms and summary["mode"] != "fused_rms":
+        p.error("--rms requires an RMSNorm report")
     print(json.dumps(summary))
     if summary["operator_mismatches"]:
         raise SystemExit("Fixed-shape KV, logits or greedy tokens differ")

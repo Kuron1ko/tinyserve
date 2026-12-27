@@ -68,6 +68,7 @@ class Config:
     use_cuda_graphs: bool = True
     seed: int = 0
     fused_rope: bool = False
+    fused_rms: bool = False
 
 
     def __post_init__(self):
@@ -861,8 +862,12 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+        self.fused_rms = False
 
     def forward(self, x):
+        if self.fused_rms:
+            from pd.rms import rms_norm
+            return rms_norm(x, self.weight, self.eps)
         xf = x.float()
         return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) \
                                  + self.eps) * self.weight.float()).to(x.dtype)
@@ -1128,6 +1133,15 @@ class ModelRunner:
         if cfg.fused_rope:
             for layer in self.model.layers:
                 layer.self_attn.fused_rope = True
+
+        if cfg.fused_rms:
+            # Only the dense residual stream. Q/K per-head norms are 3-D.
+            if cfg.dtype != torch.bfloat16 or self.model.cfg.hidden_size % 256:
+                raise ValueError("fused_rms requires BF16 and a hidden width divisible by 256")
+            self.model.norm.fused_rms = True
+            for layer in self.model.layers:
+                layer.input_layernorm.fused_rms = True
+                layer.post_attention_layernorm.fused_rms = True
 
         # get the model config
         mc = self.model.cfg

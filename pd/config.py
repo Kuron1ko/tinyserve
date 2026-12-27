@@ -4,6 +4,7 @@ import math
 
 COST_POLICIES = ("fifo_cost", "fifo_wait_cost")
 PREFILL_POLICIES = ("mixed", "fifo", "adaptive", "fifo_slack", *COST_POLICIES)
+FUSED_KERNELS = ("fused_rope", "fused_rms")
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class PDConfig:
     l2_recency: int = 0  # V2.3 only, limit L2 eviction scores by leaf recency
     fused_rope: int = 0  # Graph capture-time choice on both workers
     l2_lru: int = 0  # V2.3 only, retain weighted L1 and use leaf LRU on L2
+    fused_rms: int = 0  # Fixed at launch on both workers, like fused_rope
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -112,9 +114,11 @@ class PDConfig:
                 self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (
                     self.cost_weight, self.recovery_wait_weight)):
             raise ValueError("Invalid V2 policy parameters")
-        if (type(self.fused_rope) is not int or self.fused_rope not in (0, 1)
-                or self.fused_rope and (self.variant == "V1" or self.attention_backend == "torch")):
-            raise ValueError("fused_rope must be 0 or 1 and requires V2 CUDA attention when enabled")
+        for name in FUSED_KERNELS:
+            flag = getattr(self, name)
+            if (type(flag) is not int or flag not in (0, 1)
+                    or flag and (self.variant == "V1" or self.attention_backend == "torch")):
+                raise ValueError(f"{name} must be 0 or 1 and requires V2 CUDA attention when enabled")
         if (type(self.l2_recency) is not int or self.l2_recency not in (0, 1)
                 or (self.variant != "D" and self.l2_recency)):
             raise ValueError("l2_recency must be 0 or 1 and requires V2.3 (variant D) when enabled")

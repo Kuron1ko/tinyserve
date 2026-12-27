@@ -137,6 +137,13 @@ def optimization_plans(expansion, limited):
             # Static kernels are captured at launch. Restart the server for
             # each arm and alternate arm order between the two card pairs.
             rope[f"rope{tag}{suffix}"] = dict(staged(port, seeds, order), fused_rope=value)
+            rope[f"rms{tag}{suffix}"] = dict(staged(port + 600, seeds, order), fused_rope=1, fused_rms=value)
+        # Run the smaller seed shard on the cards with more primary rounds.
+        revisit_seeds = [0, 1] if suffix == "01" else [2, 3, 4]
+        revisit_order = "A B0 B C D" if suffix == "01" else "B C D A B0"
+        rope[f"rmsReturn{suffix}"] = dict(
+            staged(port + 700, revisit_seeds, revisit_order), fused_rope=1, fused_rms=1,
+            roots_file="artifacts/plans/revisit_holdout.roots")
         # Diagnostic only. Two 16K contexts worth of D pages, keeping the
         # existing floor and all other limits identical for A and B0.
         capacity = staged(port + 300, seeds, "A B0" if suffix == "01" else "B0 A")

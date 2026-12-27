@@ -14,6 +14,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.agentic import digest, encode
+from pd.config import FUSED_KERNELS
 
 
 def read(path):
@@ -61,27 +62,40 @@ def matrix_history_pages(config):
     return max(sizes, default=default)
 
 
-def matrix_fused_rope(config):
-    """Static implementation choice. Changing it requires a fresh server."""
+def matrix_fused_kernels(config):
+    """Validate launch-only kernels before any suite can reuse a warm graph."""
     suites = config.get("suites", [])
-    rope = config.get("fused_rope", 0)
-    if (type(rope) is not int or rope not in (0, 1) or "fused_rope" in config.get("settings", {})
-            or any("fused_rope" in s or "fused_rope" in s.get("settings", {}) for s in suites)):
-        raise ValueError("Set fused_rope=0/1 at top level before graph capture")
-    if rope and (config.get("attention_backend") == "torch" or
-                 any("V1" in s.get("variants", ()) for s in suites)):
-        raise ValueError("fused_rope requires a V2 CUDA series")
-    return rope
+    flags = {name: config.get(name, 0) for name in FUSED_KERNELS}
+    for name, value in flags.items():
+        if (type(value) is not int or value not in (0, 1) or name in config.get("settings", {})
+                or any(name in s or name in s.get("settings", {}) for s in suites)):
+            raise ValueError(f"Set {name}=0/1 at top level before graph capture")
+        if value and (config.get("attention_backend") == "torch" or
+                      any("V1" in s.get("variants", ()) for s in suites)):
+            raise ValueError(f"{name} requires a V2 CUDA series")
+    return flags
+
+
+def check_fused_kernels(config, effective):
+    # Archives from before each switch was added used the original kernel.
+    for name, expected in matrix_fused_kernels(config).items():
+        actual = effective.get(name, 0)
+        if type(actual) is not int or actual != expected:
+            raise ValueError(f"Server {name} differs from matrix. Restart with the requested kernel.")
+
+
+def matrix_fused_rope(config):
+    return matrix_fused_kernels(config)["fused_rope"]
 
 
 def check_fused_rope(config, effective):
-    # Old archives predate this flag. An absent field means the original kernel.
-    if effective.get("fused_rope", 0) != config.get("fused_rope", 0):
-        raise ValueError("Server fused_rope differs from matrix. Restart with the requested kernel.")
+    # Compatibility for callers that only compare the RoPE switch.
+    check_fused_kernels({"fused_rope": config.get("fused_rope", 0)},
+                        {"fused_rope": effective.get("fused_rope", 0)})
 
 
 def jobs(config):
-    matrix_fused_rope(config)
+    matrix_fused_kernels(config)
     seen = set()
     overlap = matrix_overlap(config)
     history_pages = matrix_history_pages(config)
@@ -263,7 +277,7 @@ def run_one(client, config, job, folder, tokenizer, trace, align):
         if (reset.get("status") != "ok"
                 or any(reset["config"].get(k) != v for k, v in job["reset"].items())):
             raise RuntimeError(f"Unexpected reset response: {reset}")
-        check_fused_rope(config, reset["config"])
+        check_fused_kernels(config, reset["config"])
         when = time.monotonic()
         start = trace.stat()
         record["trace_start"] = start.st_size
@@ -330,7 +344,7 @@ def run(config, root, trace=None, dry_run=False, resume=False):
             folder, done = next_attempt(location(root, job), resume)
             print(f"[{n}/{len(schedule)}] {'verified' if done else 'running'} {folder}", flush=True)
             if done:
-                check_fused_rope(config, read(folder / "reset.json")["config"])
+                check_fused_kernels(config, read(folder / "reset.json")["config"])
                 check_run(folder, job, alignment)
                 continue
             row = run_one(client, config, job, folder, tokenizer, trace, alignment)
