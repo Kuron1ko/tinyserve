@@ -1,0 +1,81 @@
+r"""Generate ten seed-0, fixed-arrival rounds on two warm 1P1D services.
+
+Run in the same working directory as v2_series.py. Example:
+    python scripts/v2_fixed_plans.py --matrix ../out/alignedOn01/matrix.json \
+        --fixed-arrivals ../out/aaB01/aa01/s0/B/attempt_001/results.jsonl --out ../plans
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from bench_agentic import fixed_plan
+from pd.agentic import encode
+from scripts.run_v2_matrix import jobs, read
+
+
+def plans(matrix, fixed_arrivals):
+    versions = ["A", "B0", "B", "C", "D"]
+    suites = matrix["suites"]
+    if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
+            or suites[0]["name"] != "gpu" or suites[0]["variants"] != versions
+            or 0 not in suites[0]["seeds"] or "fixed_arrivals" in suites[0]):
+        raise ValueError("Expected the original five-version GPU matrix on port 21301 with seed 0")
+    suite = suites[0]
+    source = Path(fixed_arrivals)
+    if not source.is_file() or not source.stat().st_size:
+        raise ValueError(f"Missing or empty fixed-arrival source: {source}")
+    summary = read(source.with_suffix(".summary.json"))
+    cfg = summary["config"]
+    if (cfg["seed"] != 0 or cfg["rate"] != suite["rate"] or cfg.get("fixed_arrivals")
+            or not summary["plan_complete"] or not summary["succeeded"] or summary["failed"]):
+        raise ValueError("Expected a successful closed-loop seed-0 source at the matrix rate")
+    # Archived rounds carry the original plan. Reuse the benchmark's checks
+    # for content, dependency times and completion times before writing either file.
+    original = source.with_suffix(".plan.json")
+    if original.is_file():
+        recorded = read(original)
+        fixed_plan(source, recorded["header"], recorded["entries"])
+
+    result = {}
+    for suffix, start in (("01", 1), ("23", 6)):
+        rounds = []
+        for i in range(len(versions)):
+            order = versions[i:] + versions[:i]
+            if suffix == "23":
+                order.reverse()
+            rounds.append(dict(suite, name=f"fixed{start+i:02d}", seeds=[0], variants=order))
+        design = dict(matrix, url=f"http://127.0.0.1:213{suffix}",
+                      fixed_arrivals=str(fixed_arrivals), suites=rounds)
+        list(jobs(design))  # Validate launch settings and reset options as the series runner will.
+        result[f"fixedAll{suffix}.json"] = design
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--matrix", type=Path, required=True)
+    parser.add_argument("--fixed-arrivals", required=True, help="Closed-loop results.jsonl with its summary")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    designs = plans(read(args.matrix), args.fixed_arrivals)
+    args.out.mkdir(parents=True, exist_ok=True)
+    pending = {}
+    for name, design in designs.items():
+        path = args.out / name
+        if not path.exists():
+            pending[path] = json.dumps(design, indent=2, allow_nan=False) + "\n"
+        elif encode(read(path)) != encode(design):
+            raise ValueError(f"Refusing to replace an existing design at {path}")
+    for path, text in pending.items():
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+    for name in designs:
+        print(args.out / name)
+
+
+if __name__ == "__main__":
+    main()

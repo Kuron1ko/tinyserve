@@ -1,0 +1,88 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from pd.agentic import digest, encode
+from scripts.run_v2_matrix import client_args, jobs, read
+from scripts.v2_fixed_plans import main, plans
+from scripts.v2_plans import optimization_plans, plans as base_plans
+
+
+class FixedPlansTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.out = self.root / "new plans"
+        self.matrix = self.root / "tilesOn01.json"
+        self.source = self.root / "aaB01" / "aa01" / "s0" / "B" / "attempt_001" / "results.jsonl"
+        self.source.parent.mkdir(parents=True)
+        limited = base_plans("model", Path("frozen"), "slo")["limited"]
+        self.design = optimization_plans({}, limited)["tilesOn01"]
+        self.matrix.write_bytes(encode(self.design))
+        entry = dict(client_id="x", depends_on=[], root_arrival_s=0.)
+        header = dict(seed=0)
+        self.source.write_bytes(encode(dict(entry, ok=True, planned_arrival_s=0., actual_send_s=.1,
+                                            completion_s=.2)) + b"\n")
+        self.source.with_suffix(".plan.json").write_bytes(encode(dict(header=header, entries=[entry])))
+        self.summary = self.source.with_suffix(".summary.json")
+        self.summary.write_bytes(encode(dict(plan_sha256=digest(encode([header, [entry]])),
+                                             plan_complete=True, succeeded=1, failed=0,
+                                             config=dict(seed=0, rate=30))))
+        self.args = ["--matrix", str(self.matrix), "--fixed-arrivals", self.source.as_posix(),
+                     "--out", str(self.out)]
+
+    @patch("builtins.print")
+    def test_rounds_rotate_reverse_and_pass_identical_due_time_source(self, _):
+        main(self.args)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"fixedAll01.json", "fixedAll23.json"})
+        original = self.design["suites"][0]
+        for suffix, start in (("01", 1), ("23", 6)):
+            plan = read(self.out / f"fixedAll{suffix}.json")
+            self.assertEqual(plan, dict(self.design, url=f"http://127.0.0.1:213{suffix}",
+                                        fixed_arrivals=self.source.as_posix(), suites=plan["suites"]))
+            runs = list(jobs(plan))
+            self.assertEqual((len(plan["suites"]), len(runs)), (5, 25))
+            for i, suite in enumerate(plan["suites"]):
+                order = original["variants"][i:] + original["variants"][:i]
+                if suffix == "23":
+                    order.reverse()
+                self.assertEqual(suite, dict(original, name=f"fixed{start+i:02d}", seeds=[0], variants=order))
+                self.assertEqual([j["variant"] for j in runs if j["suite"] == suite["name"]], order)
+            args = client_args(plan, runs[-1], self.root / "replay.jsonl")
+            self.assertEqual(args[args.index("--fixed-arrivals")+1], self.source.as_posix())
+            self.assertEqual(args[args.index("--seed")+1], "0")
+
+    @patch("builtins.print")
+    def test_preflight_both_files_before_writes_and_preserve_matching_design(self, _):
+        self.out.mkdir()
+        existing = self.out / "fixedAll23.json"
+        existing.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "Refusing"):
+            main(self.args)
+        self.assertFalse((self.out / "fixedAll01.json").exists())
+        self.assertEqual(existing.read_bytes(), b"{}")
+        same = encode(plans(self.design, self.source.as_posix())[existing.name])
+        existing.write_bytes(same)
+        main(self.args)
+        main(self.args)
+        self.assertEqual(existing.read_bytes(), same)
+
+    def test_bad_matrix_and_unusable_arrival_sources(self):
+        with self.assertRaisesRegex(ValueError, "21301"):
+            plans(dict(self.design, url="http://127.0.0.1:21323"), self.source)
+        with self.assertRaisesRegex(ValueError, "Missing or empty"):
+            plans(self.design, self.root / "absent.jsonl")
+        self.source.write_bytes(encode(dict(read(self.source), planned_arrival_s=.1)))
+        with self.assertRaisesRegex(ValueError, "timing mismatch"):
+            main(self.args)
+        for cfg in (dict(seed=2, rate=30), dict(seed=0, rate=20), dict(seed=0, rate=30, fixed_arrivals="x")):
+            self.summary.write_bytes(encode(dict(read(self.summary), config=cfg)))
+            with self.assertRaisesRegex(ValueError, "seed-0"):
+                main(self.args)
+        self.assertFalse(self.out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
