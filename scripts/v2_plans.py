@@ -83,7 +83,16 @@ def optimization_plans(expansion, limited):
         return history(port, seeds, order, async_history=0, retain_warm_pages=1,
                        reuse_evicted_pages=0, overlap_schedule=1)
 
+    def retry_overlap(port, seeds, order):
+        plan = overlap(port, seeds, order)
+        plan["settings"]["reuse_staging_refusal"] = 1
+        return plan
+
     return {
+        "auditBudget01": dict(retry_overlap(19501, SEEDS, "C"),
+                              suites=paired("budget", "C", lambda f: dict(prefetch_guard=f))),
+        "retryChain01": retry_overlap(19301, [0, 1, 2], "A B0 B C D"),
+        "retryChain23": retry_overlap(19323, [3, 4], "C D A B0 B"),
         "olchain01": overlap(18801, [0, 1, 2], "A B0 B C D"),
         "olstage01": overlap(19201, SEEDS, "B0 B"),
         "olchain23": overlap(18823, [3, 4], "C D A B0 B"),

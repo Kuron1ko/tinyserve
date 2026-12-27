@@ -1,0 +1,48 @@
+--- a/pd/runtime.py
++++ b/pd/runtime.py
+@@ -111,4 +111,5 @@
+
+     def _consume(self, message):
++        _t0 = time.monotonic()
+         events = unpack_events(message, self.config.cache_event_batch)
+         if self.trace or self.diagnostics:
+@@ -126,4 +127,7 @@
+                     self.last_diagnostic_flush = now
+         for event in events:
++            if event["kind"] == "token":
++                event["_audit_received"] = _t0
++                event["_audit_flushed"] = time.monotonic()
+             kind, role = event["kind"], event.get("role")
+             if kind == "location" and self.directory:
+--- a/pd_server.py
++++ b/pd_server.py
+@@ -24,4 +24,5 @@
+     tokenizer = AutoTokenizer.from_pretrained(cfg.model)
+     holder = {}
++    _rows = []
+
+     @asynccontextmanager
+@@ -33,4 +34,6 @@
+         finally:
+             runtime.close()
++            with open(os.environ["TS_ROWS"], "x") as fp:
++                json.dump(_rows, fp)
+
+     app = FastAPI(lifespan=lifespan)
+@@ -146,10 +149,16 @@
+                     async with aclosing(runtime.generate(ids, params, rid, **metadata)) as stream:
+                         async for event in stream:
++                            _w = time.monotonic()
+                             if await request.is_disconnected():
+                                 return
++                            _f = time.monotonic()
+                             payload = "data: " + json.dumps(format_result(event, True)) + "\n\n"
+                             if diagnostic and len(out_ids) == 1:
+                                 diagnostic(rid, "first_sse_yield")
++                            _y = time.monotonic()
+                             yield payload
++                            _rows.append((event["rid"], len(out_ids), handler_start, event["time"],
++                                          event["_audit_received"], event["_audit_flushed"],
++                                          _w, _f, _y, time.monotonic()))
+                 except (RuntimeError, TimeoutError) as exc:
+                     yield "data: " + json.dumps({"error": {"message": str(exc)}}) + "\n\n"
