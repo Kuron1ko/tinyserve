@@ -1,0 +1,45 @@
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pd.config import PDConfig
+from pd.worker import make_engine
+from pd_server import build_parser, config_from_args
+from scripts.run_v2_matrix import check_fused_kernels, jobs, matrix_fused_kernels
+from scripts.v2_plans import optimization_plans, plans
+
+
+class PrefillTileOptions(unittest.TestCase):
+    @patch("pd.worker.Engine")
+    @patch("pd_server.torch.cuda.device_count", return_value=2)
+    def test_prefill_only(self, count, engine):
+        parser = build_parser()
+        base = ["--model", "q", "--variant", "B0", "--attention-backend", "triton_split_decode"]
+        self.assertEqual(parser.parse_args(base).prefill_tiles, 0)
+        cfg = config_from_args(parser, parser.parse_args(base + ["--prefill-tiles", "1"]))
+        for role in ("P", "D"):
+            make_engine(cfg, role)
+            self.assertIs(engine.call_args.args[0].prefill_tiles, role == "P")
+
+    def test_invalid_settings(self):
+        for change in [dict(variant="V1"), dict(attention_backend="flash_attn"),
+                       dict(attention_backend="torch"), dict(prefill_tiles=2), dict(prefill_tiles=True)]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "prefill_tiles"):
+                PDConfig("q", **{"variant": "B0", "prefill_tiles": 1, **change})
+        for change in [dict(attention_backend="flash_attn"), dict(settings=dict(prefill_tiles=1)),
+                       dict(suites=[dict(variants=["C"], prefill_tiles=0)])]:
+            with self.assertRaisesRegex(ValueError, "prefill_tiles"):
+                matrix_fused_kernels(dict(prefill_tiles=1, **change))
+        check_fused_kernels({}, {})  # pre-switch archives
+        with self.assertRaisesRegex(ValueError, "prefill_tiles"):
+            check_fused_kernels({"prefill_tiles": 1}, {})
+
+    def test_only_tiles_change_in_each_cohort(self):
+        designs = optimization_plans({}, plans("q", Path("frozen"), "slo")["limited"])
+        for prefix, control in (("tiles", "rmsOn"), ("tilesReturn", "rmsReturn")):
+            for pair in ("01", "23"):
+                for value, arm in enumerate(("Off", "On")):
+                    trial = designs[prefix + arm + pair]
+                    self.assertEqual(trial, dict(designs[control + pair],
+                                                 url=trial["url"], prefill_tiles=value))
+                    self.assertEqual(len(list(jobs(trial))), 5 * len(trial["suites"][0]["seeds"]))

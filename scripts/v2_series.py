@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pd.config import FUSED_KERNELS
+from pd.config import KERNEL_FLAGS
 from scripts.run_v2_matrix import (check_launch_settings, jobs, location, matrix_fused_kernels,
                                    matrix_history_pages, matrix_overlap, matrix_page_copy, matrix_resume_bytes,
                                    next_attempt, read, run)
@@ -92,7 +92,7 @@ def server(config, devices, variant, logdir):
         cmd += ["--resume-kv-bytes", str(config["resume_kv_bytes"])]
     if variant != "V1":
         cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
-        for name in FUSED_KERNELS:
+        for name in KERNEL_FLAGS:
             if config.get(name):
                 cmd += ["--" + name.replace("_", "-"), "1"]
         if overlap:

@@ -34,6 +34,7 @@ def make_engine(cfg, role):
                          block_size=cfg.block_size, max_model_len=cfg.max_model_len,
                          max_num_seqs=cfg.max_num_seqs, fused_rope=bool(cfg.fused_rope),
                          fused_rms=bool(cfg.fused_rms),
+                         prefill_tiles=role == "P" and bool(cfg.prefill_tiles),
                          max_num_batched_tokens=cfg.max_batched_tokens,
                          gpu_memory_utilization=cfg.gpu_memory_utilization,
                          enable_prefix_caching=role == "P", use_cuda_graphs=role == "D" and cfg.decode_execution == "graph"))

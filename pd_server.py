@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from transformers import AutoTokenizer
 
-from pd.config import COST_POLICIES, FUSED_KERNELS, PDConfig, PREFILL_POLICIES
+from pd.config import COST_POLICIES, KERNEL_FLAGS, PDConfig, PREFILL_POLICIES
 from pd.runtime import PDRuntime
 from serve import Detokenizer
 
@@ -203,10 +203,11 @@ def build_parser(description=__doc__):
                         help="Keep V2.3 scoring on GPU and use leaf LRU in host memory (default: 0)")
     parser.add_argument("--cap-headroom", type=int, choices=(0, 1), default=defaults.cap_headroom,
                         help="Limit V2 decode headroom to max_tokens minus one (default: 0)")
-    for name in FUSED_KERNELS:
+    for name in KERNEL_FLAGS:
         parser.add_argument("--" + name.replace("_", "-"), type=int, choices=(0, 1),
-                            default=getattr(defaults, name), help="V2 CUDA kernel on P and D, fixed at launch")
-    excluded = {*FUSED_KERNELS, "model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
+                            default=getattr(defaults, name), help=("Use wider Triton prefill tiles on P for long queries (default: 0)"
+                                  if name == "prefill_tiles" else "V2 CUDA kernel on P and D, fixed at launch"))
+    excluded = {*KERNEL_FLAGS, "model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
                 "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom", "l2_recency", "l2_lru"}
     for field in fields(PDConfig):
         if field.name not in excluded:

@@ -155,6 +155,13 @@ def optimization_plans(expansion, limited):
         rope[f"rmsReturn{suffix}"] = dict(
             staged(port + 700, revisit_seeds, revisit_order), fused_rope=1, fused_rms=1,
             roots_file="artifacts/plans/revisit_holdout.roots")
+        for value, tag in enumerate(("Off", "On")):
+            rope[f"tiles{tag}{suffix}"] = dict(
+                staged(port + 1100, seeds, order), fused_rope=1, fused_rms=1,
+                prefill_tiles=value)
+            rope[f"tilesReturn{tag}{suffix}"] = dict(
+                staged(port + 1200, revisit_seeds, revisit_order), fused_rope=1, fused_rms=1,
+                roots_file="artifacts/plans/revisit_holdout.roots", prefill_tiles=value)
         # Diagnostic only. Two 16K contexts worth of D pages, keeping the
         # existing floor and all other limits identical for A and B0.
         capacity = staged(port + 300, seeds, "A B0" if suffix == "01" else "B0 A")

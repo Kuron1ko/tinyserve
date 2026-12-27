@@ -89,7 +89,8 @@ def _paged_prefill(Q, K, V, O, QSL, CUK, BT,
                    VP: tl.constexpr, VT: tl.constexpr, VH: tl.constexpr,
                    BTS: tl.constexpr, H: tl.constexpr, GROUP: tl.constexpr,
                    D: tl.constexpr, PAGE: tl.constexpr, SCALE: tl.constexpr,
-                   BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+                   BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                   PAGE_ALIGNED: tl.constexpr = False):
     tile, req, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     begin = tl.load(QSL + req)
     q_len = tl.load(QSL + req + 1) - begin
@@ -109,8 +110,17 @@ def _paged_prefill(Q, K, V, O, QSL, CUK, BT,
         for start in range(0, end, BN):
             pos = start + tl.arange(0, BN)
             valid = pos < kv_len
-            page = tl.load(BT + req * BTS + pos // PAGE, valid, 0)
-            k = tl.load(K + page[None, :] * KP + (pos % PAGE)[None, :] * KT
+            if PAGE_ALIGNED:
+                # start < end <= kv_len and PAGE is a multiple of BN. Even a
+                # partial final tile has exactly one valid physical page ID.
+                block = tl.load(BT + req * BTS + start // PAGE)
+                k_base = K + block * KP
+                v_base = V + block * VP
+            else:
+                page = tl.load(BT + req * BTS + pos // PAGE, valid, 0)
+                k_base = K + page[None, :] * KP
+                v_base = V + page[:, None] * VP
+            k = tl.load(k_base + (pos % PAGE)[None, :] * KT
                         + kv_head * KH + dim[:, None], (dim[:, None] < D) & valid[None, :], 0)
             score = tl.dot(q, k) * (SCALE * 1.4426950408889634)
             score = tl.where(valid[None, :] & (pos[None, :] <= q_pos[:, None]),
@@ -118,7 +128,7 @@ def _paged_prefill(Q, K, V, O, QSL, CUK, BT,
             new_max = tl.maximum(maximum, tl.max(score, 1))
             alpha = tl.exp2(maximum - new_max)
             weight = tl.exp2(score - new_max[:, None])
-            v = tl.load(V + page[:, None] * VP + (pos % PAGE)[:, None] * VT
+            v = tl.load(v_base + (pos % PAGE)[:, None] * VT
                         + kv_head * VH + dim[None, :], valid[:, None] & (dim[None, :] < D), 0)
             acc = acc * alpha[:, None] + tl.dot(weight.to(q.dtype), v)
             denom = denom * alpha + tl.sum(weight, 1)
@@ -177,13 +187,17 @@ def paged_attention(q, k_cache, v_cache, meta, scale, *, split_decode=False, spl
             partition_tokens, triton.next_power_of_2(d), triton.next_power_of_2(parts), num_warps=4)
     elif meta.max_query_len == 1:
         _paged_decode[(meta.num_seqs, h)](*args, BN=64, num_warps=4)
+    elif (getattr(meta, "prefill_tiles", False) and meta.max_query_len >= 256
+          and d == 128 and q.dtype == torch.bfloat16 and k_cache.shape[1] % 64 == 0):
+        _paged_prefill[(triton.cdiv(meta.max_query_len, 32), meta.num_seqs, h)](
+            *args, BM=32, BN=64, PAGE_ALIGNED=True, num_warps=4, num_stages=2)
     else:
         _paged_prefill[(triton.cdiv(meta.max_query_len, 16), meta.num_seqs, h)](
             *args, BM=16, BN=64, num_warps=4)
     return out
 
 
-def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False):
+def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False, prefill_tiles=False):
     """Compile both paths before accepting requests, using the read-only null page."""
     from types import SimpleNamespace
     q = torch.zeros((2, query_heads, k_cache.shape[-1]), dtype=k_cache.dtype, device=k_cache.device)
@@ -192,6 +206,12 @@ def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False):
         block_table=torch.zeros((1, table_width), dtype=torch.int32, device=q.device),
         num_seqs=1, max_query_len=2, max_seq_len=2)
     paged_attention(q, k_cache, v_cache, meta, q.shape[-1] ** -0.5)
+    if prefill_tiles:
+        # A larger grid is sufficient to specialize the same kernel while
+        # the device-side query length still limits writes to two rows.
+        meta.max_query_len = 256
+        meta.prefill_tiles = True
+        paged_attention(q, k_cache, v_cache, meta, q.shape[-1] ** -0.5)
     meta.query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
     meta.max_query_len = 1
     paged_attention(q[:1], k_cache, v_cache, meta, q.shape[-1] ** -0.5)

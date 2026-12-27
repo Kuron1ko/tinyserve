@@ -14,7 +14,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.agentic import digest, encode
-from pd.config import FUSED_KERNELS, PDConfig
+from pd.config import KERNEL_FLAGS, PDConfig
 
 
 def read(path):
@@ -65,7 +65,7 @@ def matrix_history_pages(config):
 def matrix_fused_kernels(config):
     """Validate launch-only kernels before any suite can reuse a warm graph."""
     suites = config.get("suites", [])
-    flags = {name: config.get(name, 0) for name in FUSED_KERNELS}
+    flags = {name: config.get(name, 0) for name in KERNEL_FLAGS}
     for name, value in flags.items():
         if (type(value) is not int or value not in (0, 1) or name in config.get("settings", {})
                 or any(name in s or name in s.get("settings", {}) for s in suites)):
@@ -73,6 +73,8 @@ def matrix_fused_kernels(config):
         if value and (config.get("attention_backend") == "torch" or
                       any("V1" in s.get("variants", ()) for s in suites)):
             raise ValueError(f"{name} requires a V2 CUDA series")
+    if flags["prefill_tiles"] and config.get("attention_backend", "triton") not in ("triton", "triton_split_decode"):
+        raise ValueError("prefill_tiles requires Triton paged attention")
     return flags
 
 

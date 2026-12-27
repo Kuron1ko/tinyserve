@@ -69,6 +69,7 @@ class Config:
     seed: int = 0
     fused_rope: bool = False
     fused_rms: bool = False
+    prefill_tiles: bool = False
 
 
     def __post_init__(self):
@@ -752,6 +753,7 @@ class AttnMetadata:
     # seq_lens_cpu[i] == cu_seqlens_k[i+1] - cu_seqlens_k[i]
     # torch_ref uses this directly as kv_len, flash-attn uses cu_seqlens_k.
     seq_lens_cpu: list[int] # [B]
+    prefill_tiles: bool = False
 
 def torch_ref_attention(
         q,         # [T ]
@@ -1272,7 +1274,8 @@ class ModelRunner:
             from paged_attention import warmup
             cache = self.model.layers[0].self_attn.kv_cache
             warmup(cache[0], cache[1], self.H, self.max_blocks_per_seq,
-                   split_decode=self.cfg.attention_backend == "triton_split_decode")
+                   split_decode=self.cfg.attention_backend == "triton_split_decode",
+                   prefill_tiles=getattr(self.cfg, "prefill_tiles", False))
         
         return num_blocks
 
@@ -1393,6 +1396,7 @@ class ModelRunner:
             max(s.num_new for s in batch) if batch else 1,  # max_query_len
             max_seq,
             qsl, seq_lens,                                  # host copies for torch_ref
+            prefill_tiles=getattr(self.cfg, "prefill_tiles", False),
         )
         return T, meta, logit_rows
 
