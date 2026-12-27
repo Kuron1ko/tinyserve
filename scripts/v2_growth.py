@@ -85,6 +85,12 @@ def plans(frozen):
         files[f"artifacts/plans/stageGrowth{suffix}.json"] = dict(
             files["artifacts/plans/stageRelock01.json"], url=f"http://127.0.0.1:200{suffix}",
             suites=[dict(s, variants=["B", "C"], seeds=list(range(5))) for s in groups])
+        # Repeat the frozen groups with fused RoPE on the same GPU pairs.
+        trial = files[f"artifacts/plans/stageGrowth{suffix}.json"]
+        relock_group = relock["suites"] if suffix == "01" else []
+        files[f"artifacts/plans/ropeGrowth{suffix}.json"] = dict(
+            trial, url=f"http://127.0.0.1:204{suffix}", fused_rope=1,
+            suites=relock_group + trial["suites"])
     for label, port, indices in (("confirm01", 8110, (0, 1, 4)), ("confirm23", 8111, (2, 3))):
         more = [dict(suites[i], variants=["C", "B"], seeds=[1, 2, 3, 4]) for i in indices]
         files[f"artifacts/plans/{label}.json"] = dict(base, url=f"http://127.0.0.1:{port}", suites=more)

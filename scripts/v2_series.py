@@ -12,7 +12,8 @@ from urllib.parse import urlsplit
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.run_v2_matrix import jobs, matrix_history_pages, matrix_overlap, next_attempt, read, run
+from scripts.run_v2_matrix import (jobs, matrix_fused_rope, matrix_history_pages, matrix_overlap,
+                                   next_attempt, read, run)
 
 
 def decode_mode(config):
@@ -30,6 +31,7 @@ def decode_mode(config):
     if ("decode_execution" in config.get("settings", {})
             or any("decode_execution" in s or "decode_execution" in s.get("settings", {}) for s in suites)):
         raise ValueError("Set decode_execution only at matrix top level, outside suites and reset settings")
+    matrix_fused_rope(config)
     mode = config.get("decode_execution", "eager")
     if mode not in ("eager", "graph"):
         raise ValueError("decode_execution must be eager or graph")
@@ -83,6 +85,8 @@ def server(config, devices, variant, logdir):
            "--trace", str(trace)]
     if variant != "V1":
         cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
+        if config.get("fused_rope"):
+            cmd += ["--fused-rope", "1"]
         if overlap:
             cmd += ["--overlap-schedule", "1"]
         if history_pages > 1:

@@ -67,6 +67,7 @@ class Config:
     enable_prefix_caching: bool = True
     use_cuda_graphs: bool = True
     seed: int = 0
+    fused_rope: bool = False
 
 
     def __post_init__(self):
@@ -890,6 +891,7 @@ class Attention(nn.Module):
             self.q_norm = RMSNorm(self.D, cfg.rms_norm_eps)
             self.k_norm = RMSNorm(self.D, cfg.rms_norm_eps)
 
+        self.fused_rope = False
         self.layer_idx = layer_idx
         self.kv_cache: torch.Tensor | None = None  # [2, num_blocks, block_size, Hkv, D]
 
@@ -903,9 +905,9 @@ class Attention(nn.Module):
         if self.qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
 
-        q, k = rotary(q, cos, sin), rotary(k, cos, sin)
-
         meta = ATTN_META # read from global
+        if not self.fused_rope or meta is None:
+            q, k = rotary(q, cos, sin), rotary(k, cos, sin)
 
         if meta is None:  # profiling run: shapes only
             return self.o_proj(q.reshape(T, -1) * 0)
@@ -920,8 +922,12 @@ class Attention(nn.Module):
         # are left as-is.
         k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
         n = meta.slot_mapping.shape[0]
-        k_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, k[:n])
-        v_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, v[:n])
+        if self.fused_rope:
+            from pd.rope import rotate_and_store
+            rotate_and_store(q, k, v, cos, sin, meta.slot_mapping, self.kv_cache)
+        else:
+            k_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, k[:n])
+            v_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, v[:n])
 
         # attend over each request's whole context through its block table
         out = ATTN_FN(q[:n], k_cache, v_cache, meta, self.D ** -0.5)
@@ -1119,6 +1125,9 @@ class ModelRunner:
 
         # load the model
         self.model = load_model(cfg.model, cfg.dtype, cfg.max_model_len)
+        if cfg.fused_rope:
+            for layer in self.model.layers:
+                layer.self_attn.fused_rope = True
 
         # get the model config
         mc = self.model.cfg

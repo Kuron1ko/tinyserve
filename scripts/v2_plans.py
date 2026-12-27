@@ -126,7 +126,17 @@ def optimization_plans(expansion, limited):
         ]
         return plan
 
+    rope = {}
+    for suffix, port, seeds, order in (("01", 20201, [0, 1, 2], "A B0 B C D"),
+                                        ("23", 20223, [3, 4], "C D A B0 B")):
+        for value, tag in enumerate(("Off", "On")):
+            # Static kernels are captured at launch. Restart the server for
+            # each arm and alternate arm order between the two card pairs.
+            rope[f"rope{tag}{suffix}"] = dict(staged(port, seeds, order), fused_rope=value)
     return {
+        **rope,
+        "ropeReturn23": dict(staged(20323, SEEDS, "C D"), fused_rope=1,
+                             roots_file="artifacts/plans/revisit_holdout.roots"),
         "recency01": recency(20101),
         "recency23": dict(recency(20123), roots_file="artifacts/plans/revisit_holdout.roots"),
         "cap01": capped(19901, [0, 1, 2]),

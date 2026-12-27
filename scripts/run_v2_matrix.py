@@ -61,7 +61,27 @@ def matrix_history_pages(config):
     return max(sizes, default=default)
 
 
+def matrix_fused_rope(config):
+    """Static implementation choice. Changing it requires a fresh server."""
+    suites = config.get("suites", [])
+    rope = config.get("fused_rope", 0)
+    if (type(rope) is not int or rope not in (0, 1) or "fused_rope" in config.get("settings", {})
+            or any("fused_rope" in s or "fused_rope" in s.get("settings", {}) for s in suites)):
+        raise ValueError("Set fused_rope=0/1 at top level before graph capture")
+    if rope and (config.get("attention_backend") == "torch" or
+                 any("V1" in s.get("variants", ()) for s in suites)):
+        raise ValueError("fused_rope requires a V2 CUDA series")
+    return rope
+
+
+def check_fused_rope(config, effective):
+    # Old archives predate this flag. An absent field means the original kernel.
+    if effective.get("fused_rope", 0) != config.get("fused_rope", 0):
+        raise ValueError("Server fused_rope differs from matrix. Restart with the requested kernel.")
+
+
 def jobs(config):
+    matrix_fused_rope(config)
     seen = set()
     overlap = matrix_overlap(config)
     history_pages = matrix_history_pages(config)
@@ -243,6 +263,7 @@ def run_one(client, config, job, folder, tokenizer, trace, align):
         if (reset.get("status") != "ok"
                 or any(reset["config"].get(k) != v for k, v in job["reset"].items())):
             raise RuntimeError(f"Unexpected reset response: {reset}")
+        check_fused_rope(config, reset["config"])
         when = time.monotonic()
         start = trace.stat()
         record["trace_start"] = start.st_size
@@ -309,6 +330,7 @@ def run(config, root, trace=None, dry_run=False, resume=False):
             folder, done = next_attempt(location(root, job), resume)
             print(f"[{n}/{len(schedule)}] {'verified' if done else 'running'} {folder}", flush=True)
             if done:
+                check_fused_rope(config, read(folder / "reset.json")["config"])
                 check_run(folder, job, alignment)
                 continue
             row = run_one(client, config, job, folder, tokenizer, trace, alignment)

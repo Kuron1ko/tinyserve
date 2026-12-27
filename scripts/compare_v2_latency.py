@@ -20,7 +20,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.agentic_metrics import quantiles
-from scripts.run_v2_matrix import check_run, jobs, location, next_attempt, read
+from scripts.run_v2_matrix import check_fused_rope, check_run, jobs, location, next_attempt, read
 
 
 DEFAULT = ("A", "B0", "B", "C", "D")
@@ -52,6 +52,7 @@ def load(root, job, align):
     state = read(folder / "run.json")
     reset = read(folder / "reset.json")
     cfg = reset["config"]
+    check_fused_rope(read(root / "matrix.json"), cfg)
     settings = {k: v for k, v in cfg.items() if k != "variant"}
     if (any(state[k] != v for k, v in job.items()) or reset["status"] != "ok"
             or any(cfg[k] != v for k, v in job["reset"].items())

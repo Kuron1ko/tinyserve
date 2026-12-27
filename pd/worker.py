@@ -32,7 +32,7 @@ def drain(q, limit=256):
 def make_engine(cfg, role):
     return Engine(Config(model=cfg.model, attention_backend=cfg.attention_backend,
                          block_size=cfg.block_size, max_model_len=cfg.max_model_len,
-                         max_num_seqs=cfg.max_num_seqs,
+                         max_num_seqs=cfg.max_num_seqs, fused_rope=bool(cfg.fused_rope),
                          max_num_batched_tokens=cfg.max_batched_tokens,
                          gpu_memory_utilization=cfg.gpu_memory_utilization,
                          enable_prefix_caching=role == "P", use_cuda_graphs=role == "D" and cfg.decode_execution == "graph"))
