@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.check_v2_trace_rows import export_plan, trace, validate
+from scripts.check_v2_trace_rows import export_plan, headroom_cases, trace, validate
 
 
 class TraceRowTests(unittest.TestCase):
@@ -57,3 +57,41 @@ class TraceRowTests(unittest.TestCase):
         self.assertEqual(set(plan), {"turns", "decode"})
         self.assertTrue(all(set(t) == {"batches", "cached", "digest"} for t in plan["turns"]))
         validate(plan, self.inputs)
+
+    def test_first_turn_requires_matching_external_page_generation(self):
+        self.events[2].update(l1_pages=1, l2_pages=0)
+        self.events[0:0] = [
+            dict(kind="cache_ref", role="P", rid="old", page=3, version=2, action="allocate"),
+            dict(kind="cache_ref", role="P", rid="target", page=3, version=2, action="hit"),
+        ]
+        rows = [json.loads(x) for x in (self.root / "results.jsonl").read_text().splitlines()]
+        rows[1].update(client_id="other-0", turn=0)
+        self.write("results", rows)
+        self.write("events", self.events)
+        case = trace(self.root, "other", 0, 0, shared_source=True)
+        self.assertEqual([t["digest"] for t in case["turns"]], ["old", "target"])
+        validate(case, self.inputs)
+        self.events[1]["version"] = 3
+        self.write("events", self.events)
+        with self.assertRaisesRegex(ValueError, "physical prefix source"):
+            trace(self.root, "other", 0, 0, shared_source=True)
+
+    def test_headroom_pair_stops_at_first_different_token(self):
+        original = self.root
+        rows = [json.loads(x) for x in (original / "results.jsonl").read_text().splitlines()]
+        for i, row in enumerate(rows):
+            row.update(index=i, request_sha256=row["request_id"], ok=True)
+        for arm in ("off", "on"):
+            self.root = original / ("cap0" + arm) / "s0" / "C" / "attempt_001"
+            self.root.mkdir(parents=True)
+            rows[1]["output_token_ids"] = [1, 2, 3] if arm == "off" else [1, 8, 9]
+            self.write("results", rows)
+            self.write("events", self.events)
+        cases = headroom_cases([original])
+        self.assertEqual(set(cases), {"x-1/cap0off/C", "x-1/cap0on/C"})
+        self.assertEqual(cases["x-1/cap0on/C"]["expected"], [1, 8])
+        self.assertEqual(len(cases["x-1/cap0on/C"]["decode"]), 1)
+        rows[1]["input_sha256"] = "another prompt"
+        self.write("results", rows)
+        with self.assertRaisesRegex(ValueError, "Incompatible headroom"):
+            headroom_cases([original])
