@@ -44,6 +44,50 @@ def measure(events, clients, **settings):
 
 
 class FifoPressureTests(unittest.TestCase):
+    def test_blocked_owner_transitions_and_shared_batch_start(self):
+        events, clients = fixture()
+        for event in events:
+            if event["rid"] == "b" and event["kind"] == "prefill_step":
+                event["time"] = 3.5
+            if event["rid"] == "b" and event.get("state") == "commit":
+                event["time"] = 3.7
+
+        def add(rid, t, kind, **fields):
+            events.append(dict(rid=rid, time=t, kind=kind, role="D", **fields))
+
+        add("a", 1, "token", index=0)
+        add("a", 1.1, "state", state="first_decode")
+        add("a", 1.3, "decode_step", runner_start=1.2, batch_id=1)
+        add("b", 3.75, "token", index=0)
+        add("b", 4, "state", state="first_decode")
+        add("a", 4.5, "decode_step", runner_start=4.25, batch_id=2)
+        add("b", 4.5, "decode_step", batch_id=2)
+        add("a", 4.75, "token", index=3, finished=True)
+        add("b", 6, "token", index=2, finished=True)
+        events.sort(key=lambda e: e["time"])
+        result = measure(iter(events), clients)
+        c = result["by_head"][0]["owner_pressure"]
+        # During [3,5) a and b hold three distinct pages. Only during
+        # [4.25,4.75) are all three needed by an executing decode.
+        self.assertEqual(c["decode_only_blocked_ms"], 500)
+        self.assertEqual(c["page_ms"], dict(prefill=500, handoff=250, first_to_decode=250,
+                                             launch=250, decode=4500, release=250, unknown=0))
+        self.assertEqual(c["share_pct"]["decode"], 75)
+        self.assertEqual(result["owner_pressure"], c)
+
+        # Without first-batch timing the later row must stay unattributed.
+        next(e for e in events if e.get("batch_id") == 2).pop("runner_start")
+        missing = measure(events, clients)["owner_pressure"]
+        self.assertGreater(missing["page_ms"]["unknown"], 0)
+        self.assertEqual(missing["decode_only_blocked_ms"], 0)
+
+    def test_no_pressure_has_no_share_and_missing_tokens_are_unknown(self):
+        result = measure(*fixture())
+        self.assertEqual(result["owner_pressure"]["share_pct"]["unknown"], 100)
+        self.assertEqual(result["owner_pressure"]["decode_only_blocked_ms"], 0)
+        no_pressure = measure(*fixture(), gpu_pages_d=8)["owner_pressure"]
+        self.assertTrue(all(x is None for x in no_pressure["share_pct"].values()))
+
     def test_longest_head_and_waiting_behind_it_are_distinct(self):
         result = measure(*fixture())
         c, d = result["by_head"][:2]

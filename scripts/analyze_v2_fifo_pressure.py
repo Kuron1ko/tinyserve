@@ -8,6 +8,9 @@ including any capped headroom. Even if every unreferenced page were immediately
 usable and every potential shared prefix available, admission requires
 capacity - distinct_other_pins + shared_prefix > target + efloor.
 The failed inequality measures a lower bound, not the cost of transferring KV.
+Within those intervals owner_pressure counts distinct page-ms. Decode spans
+the first runner_start to the final token, including gaps between GPU calls.
+decode_only_blocked_ms counts time when those owners alone prevent admission.
 """
 from __future__ import annotations
 
@@ -33,6 +36,60 @@ def shared_upper_bound(wanted, owner, count):
     return limit
 
 
+_PHASES = ("decode", "release", "launch", "first_to_decode", "handoff", "prefill", "unknown")
+_MARKERS = ("prefill", "first", "first_decode", "start", "last")
+
+
+def _phase(ts, t):
+    if t < ts["prefill"]:
+        return "prefill"
+    if "first" not in ts:
+        return "unknown"
+    if t < ts["first"]:
+        return "handoff"
+    if t >= ts.get("last", math.inf):
+        return "release"
+    if "first_decode" not in ts:
+        return "unknown"
+    if t < ts["first_decode"]:
+        return "first_to_decode"
+    if "start" not in ts or "last" not in ts:
+        return "unknown"
+    return "launch" if t < ts["start"] else "decode"
+
+
+def _attribute(counts, begin, end, others, stamps, shares, threshold):
+    # Pins stay fixed in this interval. Split only at actual owner transitions.
+    boundaries = sorted({begin, end} | {stamps[q][k] for q in others for k in _MARKERS
+                                         if k in stamps[q] and begin < stamps[q][k] < end})
+    for a, b in zip(boundaries, boundaries[1:]):
+        ms = (b - a) * 1000
+        grouped = defaultdict(set)
+        decode_share = 0
+        for q, pages in others.items():
+            phase = _phase(stamps[q], a)
+            grouped[phase].update(pages)
+            if phase == "decode":
+                decode_share = max(decode_share, shares[q])
+        if len(grouped["decode"]) - decode_share >= threshold:
+            counts["decode_only_blocked_ms"] += ms
+        # A page pinned for decode remains occupied even if a second owner
+        # is still receiving KV. Credit each page once in priority order.
+        seen = set()
+        for phase in _PHASES:
+            if phase in grouped:
+                counts[phase] += ms * len(grouped[phase] - seen)
+                seen.update(grouped[phase])
+
+
+def _pressure(counts):
+    page_ms = {k: counts[k] for k in _PHASES}
+    total = sum(page_ms.values())
+    return dict(page_ms=page_ms, share_pct={k: 100 * x / total if total else None
+                                            for k, x in page_ms.items()},
+                decode_only_blocked_ms=counts["decode_only_blocked_ms"])
+
+
 def analyze(events, clients, cfg):
     cap, floor = cfg["gpu_pages_d"], cfg["efloor_blocks"]
     if cfg["variant"] not in ("A", "B0") or cap <= 0 or floor < 0:
@@ -43,7 +100,7 @@ def analyze(events, clients, cfg):
     # Lookups and target sizes are confirmed at grant time. Read them before
     # reconstructing earlier pressure, without assuming earlier residency.
     keys, target, timeline = {}, {}, []
-    stamps = defaultdict(dict)
+    stamps, starts, first_steps = defaultdict(dict), {}, {}
     for e in events:
         kind, rid, role, t = e["kind"], e.get("rid"), e.get("role"), e["time"]
         if kind in ("fatal", "config", "reset", "preempt_plan", "recover", "stage_copy"):
@@ -65,18 +122,37 @@ def analyze(events, clients, cfg):
                 timeline.append(e)
             elif kind == "state" and e["state"] == "commit":
                 stamps[rid]["commit"] = t
+            elif kind == "state" and e["state"] == "first_decode":
+                stamps[rid]["first_decode"] = t
+            elif kind == "token":
+                if e["index"] == 0:
+                    stamps[rid]["first"] = t
+                if e.get("finished"):
+                    stamps[rid]["last"] = t
+            elif kind == "decode_step":
+                # Only the first surviving row records batch timing.
+                if "batch_id" in e and "runner_start" in e:
+                    starts[e["batch_id"]] = e["runner_start"]
+                first_steps.setdefault(rid, e)
     if keys.keys() != labels.keys() or target.keys() != labels.keys():
         raise ValueError("Incomplete D grants or prefix keys")
+    if any("prefill" not in stamps[rid] for rid in labels):
+        raise ValueError("Incomplete TTFT events")
+    for rid, step in first_steps.items():
+        start = step.get("runner_start", starts.get(step.get("batch_id")))
+        if start is not None:
+            stamps[rid]["start"] = start
 
     fifo, leases = deque(), defaultdict(set)
     behind, blocked = defaultdict(Counter), defaultdict(Counter)
+    pressure = defaultdict(Counter)
     last = 0.
     for e in timeline:
         t, rid = e["time"], e["rid"]
         if not math.isfinite(t) or t < last or rid not in labels:
             raise ValueError("Unknown request or reordered D trace")
-        duration = (t - last) * 1000
-        last = t
+        begin, last = last, t
+        duration = (t - begin) * 1000
         if fifo and duration:
             head = fifo[0]
             for waiter in fifo:
@@ -86,11 +162,14 @@ def analyze(events, clients, cfg):
             # can reference the same (physical page, allocation generation).
             others = {q: pages for q, pages in leases.items() if q != head and pages}
             used = len(set().union(*others.values()))
-            share = max((shared_upper_bound(keys[head], keys[q], len(pages))
-                         for q, pages in others.items()), default=0)
+            shares = {q: shared_upper_bound(keys[head], keys[q], len(pages))
+                      for q, pages in others.items()}
+            share = max(shares.values(), default=0)
             if cap - used + share <= target[head] + floor:
                 owners = tuple(sorted((labels[q], len(pages)) for q, pages in others.items()))
                 blocked[head][used, share, owners] += duration
+                _attribute(pressure[head], begin, t, others, stamps, shares,
+                           cap - target[head] - floor)
 
         if e["kind"] == "cache_ref":
             page = (e["page"], e["version"])
@@ -130,6 +209,7 @@ def analyze(events, clients, cfg):
                          to_d_ms=(ts["wait"] - ts["arrival"]) * 1000,
                          queue_ms=queue, head_ms=max(0., reserve - queue),
                          head_page_blocked_ms=sum(blocked[rid].values()),
+                         owner_pressure=_pressure(pressure[rid]),
                          top_occupancy=top, queued_behind_ms=dict(behind[rid]),
                          prefill_after_grant_ms=(ready - ts["grant"]) * 1000,
                          handoff_ms=(ts["commit"] - ready) * 1000))
@@ -140,6 +220,7 @@ def analyze(events, clients, cfg):
         tail.append(dict(rows[i + 1], weight=rem / 100))
     return dict(requests=len(rows), capacity_pages=cap, efloor_pages=floor,
                 cap_headroom=cfg.get("cap_headroom", 0),
+                owner_pressure=_pressure(sum(pressure.values(), Counter())),
                 ttft_p99_ms=sum(r["ttft_ms"] * r["weight"] for r in tail), tail=tail,
                 by_head=sorted(rows, key=lambda r: -r["head_ms"]))
 
