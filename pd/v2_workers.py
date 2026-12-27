@@ -34,6 +34,7 @@ class CacheWorker:
             weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
             page_copier=getattr(self, "page_copier", None),
             retain_warm_pages=bool(c.retain_warm_pages),
+            reuse_evicted_pages=bool(self.rank and c.reuse_evicted_pages and c.variant != "A"),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
         if self.rank and c.async_history and c.variant != "A":
             self.kv.transfers.start_dispatch()

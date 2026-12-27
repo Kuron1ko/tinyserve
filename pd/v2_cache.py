@@ -18,7 +18,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from itertools import islice
 
-from .v2_storage import HostBudget, PageTransfers, SubmittedCopy, Watermarks
+from .v2_storage import Done, HostBudget, PageTransfers, SubmittedCopy, Watermarks
 
 
 @dataclass(eq=False)
@@ -34,6 +34,9 @@ class _Node:
     moving: str = ""             # "in": GPU invalid, "out": CPU invalid
     pins: int = 0                # host snapshots retained by the D scheduler
     replicas: dict = field(default_factory=dict)
+    # Last proven identical L1/L2 pair: physical page, allocation generation,
+    # and the host replica version. This is neither a lease nor a directory hit.
+    copy_stamp: tuple[int, int, int] | None = None
 
 
 @dataclass
@@ -94,7 +97,7 @@ class RadixKV:
                  gpu_high=.95, gpu_low=.8, cpu_high=.95, cpu_low=.8,
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
-                 reuse_lookup_keys=False, retain_warm_pages=False):
+                 reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -106,6 +109,7 @@ class RadixKV:
             raise ValueError("Expected a P/D role, namespace and positive epsilon")
         self.role, self.history, self.weighted = role, history, weighted
         self.reuse_lookup_keys = reuse_lookup_keys
+        self.reuse_evicted_pages = reuse_evicted_pages
         self._clock, self._emit, self.epsilon = clock, emit, epsilon
         self.gpu = Watermarks(self.total, gpu_high, gpu_low)
         self.cpu = Watermarks(cpu_pages, cpu_high, cpu_low)
@@ -155,6 +159,7 @@ class RadixKV:
             nodes.extend(node.children.values())
             node.children.clear()
             node.host = None
+            node.copy_stamp = None
             node.parent = None
 
     def warm_host(self, count):
@@ -282,6 +287,27 @@ class RadixKV:
         self.versions[page] += 1
         return page
 
+    def _prefer_evicted_page(self, node):
+        """Swap an untouched copy to the front of the free list for a promotion.
+
+        The owning controller grants every writer a new generation via _take.
+        Enable this only on an exclusive pool: writes outside the allocator
+        would be invisible. A matching digest alone never authorizes reuse.
+        """
+        if node.copy_stamp is None or node.gpu or node.moving or node.host is None:
+            return False
+        page, generation, replica = node.copy_stamp
+        if (node.replicas.get(2) != replica or self.versions[page] != generation
+                or self._owner[page] is not None or self.ref_cnt[page] or self._io[page]):
+            return False
+        try:
+            index = self._free.index(page)
+        except ValueError:
+            return False
+        if index:
+            self._free[index], self._free[0] = self._free[0], page
+        return True
+
     def _unused(self, page):
         if not self.ref_cnt[page] and not self._io[page] and self._owner[page] is None:
             self._free.append(page)
@@ -336,6 +362,7 @@ class RadixKV:
         else:
             # Only an idle L2 leaf can reach this path. Moving pages and
             # retained snapshots stay ineligible until their fences finish.
+            node.copy_stamp = None
             self._host.release(1)
             if self._host_pool is not None:
                 self._host_pool.append(node.host)
@@ -452,6 +479,7 @@ class RadixKV:
         source racing a writeback pins it and cancels the eventual L1 eviction.
         """
         start = self._clock()
+        elided = not out and self.reuse_evicted_pages and self._prefer_evicted_page(node)
         if out:
             if not self._room(1, reason) or not self._host.reserve(1):
                 self._blocked_once(2, "no_reclaimable_host_leaf")
@@ -459,6 +487,7 @@ class RadixKV:
             self._outgoing.add(node)
             node.moving = "out"
         else:
+            node.copy_stamp = None
             node.moving = "in"
             node.gpu = self._take()
             self._owner[node.gpu] = node
@@ -472,8 +501,13 @@ class RadixKV:
                 host_ms = (self._clock() - alloc_start) * 1000
                 self._refresh(node.parent)
             copy_start = self._clock()
-            fence = self.transfers.submit_history(page, node.host, to_host=out)
-            submitted = self._clock()
+            if elided:
+                # Take the same I/O pin and publish at poll(), even on a hit.
+                fence = Done()
+                submitted = copy_start
+            else:
+                fence = self.transfers.submit_history(page, node.host, to_host=out)
+                submitted = self._clock()
         except Exception:
             # On a partial enqueue, ownership cannot be rolled back before
             # the last successfully submitted copy completes.
@@ -498,9 +532,15 @@ class RadixKV:
                 self._outgoing.remove(node)
             self._changed(node)
             self._location(node, 2 if out else 1, True)
-            self._totals["writeback_bytes" if out else "promotion_bytes"] += self.page_bytes
+            if self.reuse_evicted_pages:
+                node.copy_stamp = (page, self.versions[page], node.replicas[2])
+            transferred = 0 if elided else self.page_bytes
+            self._totals["writeback_bytes" if out else "promotion_bytes"] += transferred
+            if elided:
+                self._totals["promotion_elided_bytes"] += self.page_bytes
             self._log("cache_move", direction="L1->L2" if out else "L2->L1",
-                      key=node.key, page=page, bytes=self.page_bytes, reason=reason,
+                      key=node.key, page=page, bytes=transferred, reason=reason,
+                      logical_bytes=self.page_bytes, copy_elided=elided,
                       host_alloc_ms=host_ms, copy_submit_ms=(submitted - copy_start) * 1000,
                       # Includes controller scheduling and polling, not just DMA.
                       submit_to_observed_ms=(observed - submitted) * 1000,
@@ -772,6 +812,8 @@ class RadixKV:
                     # canonical entry while waiting. The local copy is valid.
                     if self._owner[page] is not None:
                         raise RuntimeError("Physical KV page has two Radix owners")
+                    # A recomputed prefix need not be byte-identical to L2.
+                    node.copy_stamp = None
                     self._owner[page] = node
                     node.gpu = page
                     self._location(node, 1, True)
@@ -838,6 +880,6 @@ class RadixKV:
             "kv_refs": sum(self.ref_cnt), "kv_io": sum(self._io),
             **{f"kv_{k}": self._totals[k] for k in (
                 "l1_hits", "l2_hits", "l1_evictions", "l2_evictions", "writeback_bytes",
-                "promotion_bytes", "host_saturated"
+                "promotion_bytes", "promotion_elided_bytes", "host_saturated"
             )},
         }
