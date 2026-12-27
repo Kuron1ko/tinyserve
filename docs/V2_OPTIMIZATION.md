@@ -154,7 +154,57 @@ CPU 控制器复现采用 38 页前缀、48 页目标、53 页竞争者，第一
 
 保留回访评分和历史复用比例。既看分层的错误驱逐与命中，也核对续轮 TTFT 和生成间隔。命中 CPU 副本仍需等待提升。
 
+## 主压力组复测
+
+**重置与内存预热。** 5ee473a 增加写回分段计时。前三次连续 D 版本回放曾观察到 Decode 进程 RSS 逐轮增加约 1.3 GiB。旧树的父子双向引用可能使 CPU 张量留到 Python 回收循环引用时才释放。在确认没有在途请求且设备同步完成后，f810f7a 显式断开旧树引用，清空其未轮询的回调。只在整轮重置时执行，运行期间的驱逐和页引用规则不变。
+
+本轮设置 `--history-warmup-pages 192`，在开始计时前同时申请并归还 192 个页大小的主存张量，约 1.31 GiB 有效载荷。该选项默认 0，不创建 KV 副本或准入预留。A 不使用历史主存页，跳过此操作。预热开销和重置开销均未计入在线吞吐。这一轮同时调整了重置和预热，不能用它单独归因两者的收益。
+
+**设置。** 1P1D，16K 上下文、分段 Triton、CUDA Graph，缓存事件每包 1 条，预取上限 2，扩页余量 256，等待代价、预取预算和重复拒绝复用开关均为 0。五个版本在同一种子上使用同一对卡，种子 0–2 用 0、1 卡，种子 3–4 用 2、3 卡。轮转每个种子首先执行的版本。每轮 12 个会话、57 条请求。压力为每秒 30 个顶层会话。
+
+**结果。** 共 25 轮，1,425 条请求全部成功。各版先按同种子配对再取中位数。时延为负表示改善，吞吐为正表示改善。表头的平均和 P99 分别计算。
+
+| 对照 | 输出吞吐 | TTFT 平均 / P99 | ITL 平均 / P99 | TPOT 平均 / P99 |
+|---|---:|---:|---:|---:|
+| A → V2.0 | −0.03% | −2.73% / −7.91% | +3.82% / **+30.63%** | +4.62% / **+12.64%** |
+| V2.0 → V2.1 | −0.60% | −19.86% / **+5.91%** | +0.67% / −0.37% | +3.64% / −4.14% |
+| V2.1 → V2.2 | +5.86% | −3.60% / −16.29% | −0.76% / −11.03% | −1.09% / −3.61% |
+| V2.2 → V2.3 | −3.61% | −0.99% / **+5.25%** | −0.76% / −0.76% | −1.00% / +0.51% |
+
+V2.0 的 TTFT P99 在五对中均改善，但生成阶段两项尾延迟五对均变慢。V2.1 平均 TTFT 五对均改善，TTFT P99 有四对上升。V2.3 吞吐五对都下降，TTFT P99 四对上升。目前仍未达到每版七项指标都无明显退化的目标。
+
+**重要限制。** 这 25 轮全部没有抢占。V2.1 和 V2.2 在此条件下没有触发不同的抢占决策，两者的观测差距不能作为策略改进，尤其应将运行顺序和实际批次差异视为干扰。V2.2 的效果单独看上面的独立扩页回放。四组相邻版本按顺序各有 5、7、2、4 对请求的输出序列不同，每组分母 285，不作逐 token 一致的声明。
+
+| 各版五轮中位数 | 输出 token/s | TTFT 平均 / P99 ms | ITL 平均 / P99 ms | TPOT 平均 / P99 ms |
+|---|---:|---:|---:|---:|
+| A | 191.33 | 1172.53 / 3188.47 | 9.22 / 16.57 | 9.38 / 10.75 |
+| V2.0 | 191.75 | 1133.81 / 2886.46 | 9.50 / 20.77 | 9.61 / 11.70 |
+| V2.1 | 191.13 | 901.39 / 3174.96 | 9.56 / 21.96 | 9.87 / 13.38 |
+| V2.2 | 199.27 | 940.47 / 2927.52 | 9.66 / 19.54 | 9.81 / 12.50 |
+| V2.3 | 194.82 | 905.27 / 3031.44 | 9.58 / 19.22 | 9.70 / 11.58 |
+
+预热期间单个 worker 最长耗时约 761 ms。各版 D 进程单轮峰值 RSS 的中位数均在 4,587–4,589 MiB。V2.3 在 D 处理历史页写回时，单轮累计申请主存耗时中位数约 225 ms。上一轮的单次 1.5 秒停顿缺少相同粒度的计时，仍不能确定由锁页分配引起。
+
 ## 复算入口
+
+### 从冻结数据重建
+
+先按[实验规程](V2_PROTOCOL.md)生成冻结清单、SLO、`limited.json` 和扩页诊断所用的 `expansion.json`、`expansion.roots`。使用 Linux Bash，在项目根目录激活虚拟环境。以下命令按顺序运行，目录使用全新路径。历史结果的代码版本见各节，用当前版本重跑会同时包含后续公共修复。
+
+```bash
+python scripts/v2_plans.py --optimization
+python scripts/v2_growth.py
+for run in wait01 guard23 budget01 hold23 confirm01 confirm23 warm01 warm23; do
+    case "$run" in
+        *01) pair=0,1 ;;
+        *23) pair=2,3 ;;
+    esac
+    python scripts/v2_series.py --config "artifacts/plans/$run.json" \
+        --devices "$pair" --root "artifacts/opt/out/$run" || break
+done
+```
+
+### 核对输出和时序
 
 在仓库根目录运行。第一个命令使用实际 GPU，其余命令从已完成的实验目录读取冻结计划和时序记录。跨目录对比必须在同一实例、同一物理卡对上完成，归档中的设备索引无法识别不同机器。
 
@@ -169,5 +219,6 @@ python scripts/compare_v2_trials.py artifacts/opt/out/packed23b1 artifacts/opt/o
 python scripts/compare_v2_trials.py artifacts/opt/out/budget01 --suite 'budget{seed}off' --after-suite 'budget{seed}on' --allow-setting prefetch_guard
 python scripts/analyze_v2_prefetch.py artifacts/opt/out/budget01 --output artifacts/budget-audit.json
 python scripts/compare_v2_growth.py artifacts/opt/out/{hold23,confirm01,confirm23} --output artifacts/growth.json
+python scripts/compare_v2_latency.py artifacts/opt/out/{warm01,warm23} --merge-seeds --suites gpu --versions A B0 B C D --output artifacts/warm.json
 python scripts/analyze_v2_prefetch.py artifacts/opt/out/split01 --suites gpu --output artifacts/prefetch.json
 ```
