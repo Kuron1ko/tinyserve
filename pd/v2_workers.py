@@ -247,6 +247,13 @@ class V2Decode(CacheWorker, DecodeWorker):
                 return False
             del job["guard_refusal"]
         start = time.monotonic(), time.thread_time()
+        # A zero-hit lease owns no pages. Pressure may have prevented a
+        # promotion, or another request may have published a matching prefix.
+        # Recheck placement even on an unchanged miss: host slots can free
+        # without changing the radix tree or GPU leases.
+        if "miss_epoch" in job and job.pop("miss_epoch") != kv.admission_epoch:
+            kv.abort_lookup(req)
+            job["hit"] = None
         if job["hit"] is None:
             hit = self.acquire_history(req, job, provisional=True)
             if hit is None:
@@ -316,6 +323,8 @@ class V2Decode(CacheWorker, DecodeWorker):
         if job["req"].block_ids:
             self.kv.abort_lookup(job["req"])
             job["hit"] = None
+        elif job["hit"] == (0, 0):
+            job["miss_epoch"] = self.kv.admission_epoch
         return False
 
     def release_provisional(self):
@@ -327,6 +336,7 @@ class V2Decode(CacheWorker, DecodeWorker):
             head["hit"] = None
             head.pop("refused_at", None)
             head.pop("guard_refusal", None)
+            head.pop("miss_epoch", None)
 
     def message(self, m):
         kind, wire = m["kind"], m.get("rid")
