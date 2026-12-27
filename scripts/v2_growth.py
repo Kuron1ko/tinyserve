@@ -74,6 +74,10 @@ def plans(frozen):
         settings=dict(base["settings"], overlap_schedule=1, retain_warm_pages=1,
                       history_warmup_pages=192, async_history=0, reuse_evicted_pages=0),
         suites=[dict(shared, variants=["B", "C"], seeds=list(range(5)))])
+    relock = files["artifacts/plans/relock01.json"]
+    files["artifacts/plans/stageRelock01.json"] = dict(
+        relock, url="http://127.0.0.1:19801",
+        settings=dict(relock["settings"], input_staging="prefill", reuse_staging_refusal=1))
     for label, port, indices in (("confirm01", 8110, (0, 1, 4)), ("confirm23", 8111, (2, 3))):
         more = [dict(suites[i], variants=["C", "B"], seeds=[1, 2, 3, 4]) for i in indices]
         files[f"artifacts/plans/{label}.json"] = dict(base, url=f"http://127.0.0.1:{port}", suites=more)

@@ -1106,6 +1106,9 @@ class ModelRunner:
     """
 
     batch_composition = None
+    packed_prefill = False
+    persistent_decode = False
+    _prefill_packet = None
 
     def __init__(self, cfg):
 
@@ -1289,6 +1292,11 @@ class ModelRunner:
         function of batch size alone. One prefill chunk of 20 next to two
         decodes would make T=22 and miss the decode graph.
         """
+        if for_graph and self.persistent_decode and batch:
+            from pd.decode_inputs import prepare_decode
+            n, inputs, qsl, lengths, rows = prepare_decode(self, batch, pad_to, overlap_ids)
+            return n, AttnMetadata(*inputs, n, 1, self.cfg.max_model_len, qsl, lengths), rows
+
         bs = self.cfg.block_size
 
         # packed streams we will copy onto the gpu buffers
@@ -1337,6 +1345,12 @@ class ModelRunner:
 
         if for_graph:
             inputs = self._stage_decode(ids, pos, slots, qsl, seq_lens, bt)
+        elif self.packed_prefill:
+            if self._prefill_packet is None:
+                from pd.prefill_inputs import PrefillInputs
+                self._prefill_packet = PrefillInputs(self.block_table, self.input_ids.numel())
+            self._packed_ids, self._packed_positions, self._packed_rows, inputs = (
+                self._prefill_packet.upload(ids, pos, slots, qsl, seq_lens, bt, logit_rows))
         else:
             self.input_ids[:T].copy_(torch.tensor(ids))
             self.positions[:T].copy_(torch.tensor(pos))
@@ -1462,7 +1476,10 @@ class ModelRunner:
             hidden = out                   # the buffer captured above
         else:
             T, ATTN_META, rows = self._prepare(batch)   # true T, true max(seq_lens)
-            hidden = self.model(self.input_ids[:T], self.positions[:T])
+            if self.packed_prefill:
+                hidden = self.model(self._packed_ids, self._packed_positions)
+            else:
+                hidden = self.model(self.input_ids[:T], self.positions[:T])
 
         if self.batch_composition is not None:
             self.batch_composition.record(batch, graph_replayed=size is not None,
@@ -1472,7 +1489,12 @@ class ModelRunner:
         sampling_batch = batch if len(rows) == len(batch) else [s for s in batch if s.completes_prompt]
         # Consecutive decode rows precede padding in a captured graph. A
         # slice avoids constructing and transferring an index tensor per step.
-        selected = hidden[:len(rows)] if rows == list(range(len(rows))) else hidden[rows]
+        if rows == list(range(len(rows))):
+            selected = hidden[:len(rows)]
+        elif size is None and self.packed_prefill:
+            selected = hidden[self._packed_rows]
+        else:
+            selected = hidden[rows]
         logits = self.model.logits(selected)
         if overlap_ids is not None:
             return logits.argmax(-1), logits

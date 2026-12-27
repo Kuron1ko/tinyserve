@@ -48,6 +48,8 @@ class _Session:
     previous: tuple = ()
     reused: int = 0
     computed: int = 0
+    _k_inputs: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    _k: float = field(default=0., init=False, repr=False, compare=False)
 
     def observe(self, now, keys):
         if self.last is not None:
@@ -70,8 +72,14 @@ class _Session:
         if not self.reused:
             return math.inf
         age = max(0., now - self.last)
-        variance = max(0., self.m2 / self.intervals)
-        k = self.mean**2 / (self.mean**2 + variance + epsilon**2)
+        # Only k is independent of the scoring clock and the current node.
+        inputs = (self.mean, self.m2, self.intervals, epsilon)
+        if self._k_inputs != inputs:
+            variance = max(0., self.m2 / self.intervals)
+            mean_sq = self.mean**2
+            self._k = mean_sq / (mean_sq + variance + epsilon**2)
+            self._k_inputs = inputs
+        k = self._k
         return (epsilon + k * abs(self.mean - age) + (1 - k) * age) * self.computed / self.reused
 
 
@@ -337,14 +345,19 @@ class RadixKV:
 
     def _score(self, node, now):
         fallback = self.epsilon + max(0., now - node.used)
-        if not self.weighted:
+        if not self.weighted or not node.sessions:
             return fallback
+        if len(node.sessions) == 1:
+            history = self._sessions.get(next(iter(node.sessions)))
+            return fallback if history is None else history.score(now, self.epsilon, fallback)
         return min((self._sessions[s].score(now, self.epsilon, fallback)
                     for s in node.sessions if s in self._sessions), default=fallback)
 
     def _victim(self, candidates):
         now = self._clock()
         if self.weighted:
+            if isinstance(candidates, (set, list)) and len(candidates) == 1:
+                return next(iter(candidates))
             return min(candidates, key=lambda n: (-self._score(n, now), n.used, n.key))
         return min(candidates, key=lambda n: (n.used, n.key))
 
@@ -700,6 +713,9 @@ class RadixKV:
             count = min(count, len(req.token_ids) - 1)
         return max(0, count // self.block_size)
 
+    def _can_promote(self, reserved):
+        return not self._drain[1] and self.total - self.num_free + reserved + 1 < self.gpu.start
+
     def _prefix(self, req, count, reason, reserved=0):
         node = self._root
         batch = [] if self.history_batch_pages > 1 else None
@@ -715,7 +731,7 @@ class RadixKV:
             if not node.gpu:
                 # Crossing the high watermark would immediately start eviction.
                 # Outstanding promotions already hold physical destination pages.
-                if (self._drain[1] or self.total - self.num_free + reserved + 1 >= self.gpu.start):
+                if not self._can_promote(reserved):
                     break
                 self._move(node, out=False, reason=reason, batch=batch)
             yield node, 2
@@ -811,6 +827,10 @@ class RadixKV:
         """
         if reserved < 0 or k < 0:
             raise ValueError("Negative prefetch budget")
+        # Unlike acquire(), speculative traversal makes no LRU touches and
+        # takes no leases. Skip even hashing a prefix that cannot start I/O.
+        if not self._host.history or not self._can_promote(reserved):
+            return 0
         before = self.num_free
         for req in islice(requests, k):
             for _ in self._prefix(req, self._limit(req, None), "prefetch", reserved):

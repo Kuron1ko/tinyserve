@@ -380,7 +380,7 @@ class DecodeWorker(Worker):
     def emit(self, job, token):
         req = job["req"]
         req.token_ids.append(token)
-        n = len(req.output_ids)
+        n = req.num_tokens - req.prompt_len
         reason = None
         if token in self.engine.stop_ids and not req.params.ignore_eos:
             reason = "stop"

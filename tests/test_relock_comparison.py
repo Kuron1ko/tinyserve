@@ -34,6 +34,8 @@ class RelockComparisonTests(unittest.TestCase):
     def test_overlap_chains_keep_controls_matched(self):
         plans = optimization_plans({}, {"settings": {}})
         for names, versions in [(("olchain01", "olchain23"), {"A", "B0", "B", "C", "D"}),
+                                (("stageChain01", "stageChain23"), {"A", "B0", "B", "C", "D"}),
+                                (("stageReturn23",), {"C", "D"}),
                                 (("retryChain01", "retryChain23"), {"A", "B0", "B", "C", "D"}),
                                 (("olstage01",), {"B0", "B"}), (("olreturn23",), {"C", "D"})]:
             group = [job for name in names for job in jobs(plans[name])]
@@ -43,5 +45,7 @@ class RelockComparisonTests(unittest.TestCase):
             for job in group:
                 self.assertEqual(job["reset"]["overlap_schedule"], 1)
                 self.assertEqual(job["reset"].get("reuse_staging_refusal", 0),
-                                 int(names[0].startswith("retryChain")))
+                                 int(names[0].startswith(("stage", "retryChain"))))
+                self.assertEqual(job["reset"].get("input_staging", "legacy"),
+                                 "prefill" if names[0].startswith("stage") else "legacy")
                 self.assertEqual(job["reset"].get("history_batch_pages", 1), 1)

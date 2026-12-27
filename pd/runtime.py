@@ -161,7 +161,7 @@ class PDRuntime:
                    "cost_weight", "cost_reference", "pressure_factor", "recovery_slots",
                    "decision_budget_ms", "revisit_epsilon", "recovery_wait_weight",
                    "history_warmup_pages", "reuse_staging_refusal", "async_history", "retain_warm_pages",
-                   "reuse_evicted_pages", "overlap_schedule", "history_batch_pages"}
+                   "reuse_evicted_pages", "overlap_schedule", "history_batch_pages", "input_staging"}
         if (not self.config.experiment_reset or self.config.variant == "V1"
                 or not isinstance(changes, dict) or set(changes)-allowed or changes.get("variant") == "V1"):
             raise ValueError("Reset only supports V2 policy changes")

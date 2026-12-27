@@ -68,6 +68,7 @@ class PDConfig:
     reuse_staging_refusal: int = 0
     overlap_schedule: int = 0  # V2 D controller overlaps scheduling with graph execution
     history_batch_pages: int = 1  # Maximum D history pages per transfer task
+    input_staging: str = "legacy"  # Controls input assembly only, independent of PD scheduling
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -106,6 +107,12 @@ class PDConfig:
                 self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (
                     self.cost_weight, self.recovery_wait_weight)):
             raise ValueError("Invalid V2 policy parameters")
+        if self.input_staging not in ("legacy", "prefill", "decode", "both"):
+            raise ValueError("input_staging must be legacy, prefill, decode or both")
+        if self.input_staging != "legacy" and self.variant == "V1":
+            raise ValueError("Optimized input_staging requires V2")
+        if self.input_staging in ("decode", "both") and self.decode_execution != "graph":
+            raise ValueError("Persistent decode inputs require graph decode")
         if self.decode_execution not in ("eager", "graph"):
             raise ValueError("decode_execution must be eager or graph")
         if self.overlap_schedule:

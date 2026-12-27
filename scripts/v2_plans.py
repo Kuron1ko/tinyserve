@@ -88,7 +88,31 @@ def optimization_plans(expansion, limited):
         plan["settings"]["reuse_staging_refusal"] = 1
         return plan
 
+    def stage_inputs(port, seeds):
+        # Williams order on four modes. Each mode occupies each position once
+        # over the first four seeds, with all adjacent ordered pairs represented.
+        modes = ("legacy", "prefill", "decode", "both")
+        plan = retry_overlap(port, seeds, "B")
+        plan["suites"] = [
+            dict(name=f"inputs{seed}{mode}", seeds=[seed], rate=30, variants=["B"],
+                 settings=dict(input_staging=mode))
+            for seed in seeds for offset in (0, 1, 3, 2)
+            for mode in (modes[(seed + offset) % 4],)
+        ]
+        return plan
+
+    def staged(port, seeds, order):
+        plan = retry_overlap(port, seeds, order)
+        plan["settings"]["input_staging"] = "prefill"
+        return plan
+
     return {
+        "stageChain01": staged(19701, [0, 1, 2], "A B0 B C D"),
+        "stageChain23": staged(19723, [3, 4], "C D A B0 B"),
+        "stageReturn23": dict(staged(19823, SEEDS, "C D"),
+                              roots_file="artifacts/plans/revisit_holdout.roots"),
+        "inputs01": stage_inputs(19601, [0, 1, 2]),
+        "inputs23": stage_inputs(19623, [3, 4]),
         "auditBudget01": dict(retry_overlap(19501, SEEDS, "C"),
                               suites=paired("budget", "C", lambda f: dict(prefetch_guard=f))),
         "retryChain01": retry_overlap(19301, [0, 1, 2], "A B0 B C D"),

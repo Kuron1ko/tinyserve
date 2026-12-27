@@ -195,8 +195,10 @@ def build_parser(description=__doc__):
                         help="Overlap V2 D scheduling with CUDA graph execution (incompatible with --profile-dir)")
     parser.add_argument("--history-batch-pages", type=int, metavar="N", default=defaults.history_batch_pages,
                         help="Maximum V2 D history pages per transfer task (default 1 disables batching)")
+    parser.add_argument("--input-staging", choices=("legacy", "prefill", "decode", "both"),
+                        default=defaults.input_staging, help="V2 packed prefill / persistent graph inputs")
     excluded = {"model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
-                "overlap_schedule", "history_batch_pages"}
+                "overlap_schedule", "history_batch_pages", "input_staging"}
     for field in fields(PDConfig):
         if field.name not in excluded:
             value = getattr(defaults, field.name)

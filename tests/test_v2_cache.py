@@ -349,6 +349,33 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(kv.host_free, 0)
         kv.release_host(3)
 
+    def test_prefetch_skips_impossible_walks_but_retries_after_release(self):
+        from unittest.mock import patch
+
+        kv = self.make(cpu_pages=8, pages=4, gpu_high=.75, gpu_low=.25)
+        r = req(tokens=(1, 2, 3, 4))
+        self.write(kv, r)
+        kv.free_request(r)
+        with patch.object(kv, "_pieces", wraps=kv._pieces) as pieces:
+            self.assertEqual(kv.prefetch([r], 1), 0)  # no L2 replica
+            with self.assertRaises(ValueError):
+                kv.prefetch([r], 1, reserved=-1)
+            for _ in range(2):
+                kv.reclaim(kv.total)
+                kv.poll()
+            self.assertEqual(kv.stats()["kv_host_history"], 2)
+            self.assertEqual(kv.prefetch([r], 1, reserved=2), 0)
+            kv._drain[1] = True
+            self.assertEqual(kv.prefetch([r], 1), 0)
+            pieces.assert_not_called()
+            kv.poll()
+            # The first promotion exhausts this tighter speculative budget.
+            self.assertEqual(kv.prefetch([r], 1, reserved=1), 1)
+            pieces.assert_called_once()
+            kv.poll()
+            self.assertEqual(kv.prefetch([r], 1), 1)
+            self.assertEqual(pieces.call_count, 2)
+
     def test_promotion_cancel_prefetch_and_headroom(self):
         kv = self.make(cpu_pages=4, pages=4, gpu_high=.75, gpu_low=.25)
         a = req(tokens=(1, 2))

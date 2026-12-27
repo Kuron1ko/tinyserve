@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 from copy import deepcopy
 from collections import deque
+from itertools import islice
 from math import ceil
 
 import torch
@@ -22,7 +23,13 @@ from .v2_storage import PageTransfers
 class CacheWorker:
     def __init__(self, *args):
         super().__init__(*args)
+        self.configure_inputs()
         self.new_cache()
+
+    def configure_inputs(self):
+        mode = self.cfg.input_staging
+        self.engine.runner.packed_prefill = self.rank == 0 and mode in ("prefill", "both")
+        self.engine.runner.persistent_decode = self.rank == 1 and mode in ("decode", "both")
 
     def new_cache(self):
         c = self.cfg
@@ -52,6 +59,7 @@ class CacheWorker:
         torch.cuda.synchronize(self.device)
         self.cfg = replace(self.cfg, **m["changes"])
         self.kv.retire_after_sync()
+        self.configure_inputs()
         self.new_cache()
         if self.rank:
             self.new_policy()
@@ -72,6 +80,7 @@ class CacheWorker:
         self.flush_cache_events()
         if time.monotonic() - self.last_metrics >= .25:
             super().metrics(**fields, cache=self.kv.stats(), variant=self.cfg.variant,
+                            input_staging=self.cfg.input_staging,
                             physical_capacity=self.caches[0].shape[1]-1)
 
     def elapsed(self, rid, start, operation):
@@ -123,7 +132,7 @@ class V2Prefill(CacheWorker, PrefillWorker):
         self.kv.poll()
         if self.prefetch_due:
             self.prefetch_due = False
-            self.kv.prefetch([self.request(m) for m in list(self.waiting)[:self.cfg.prefetch_k]],
+            self.kv.prefetch([self.request(m) for m in islice(self.waiting, self.cfg.prefetch_k)],
                              self.cfg.prefetch_k)
         self.paused = paused
         # Backpressure blocks new work. Always let a recovery or already-granted
@@ -508,9 +517,10 @@ class V2Decode(CacheWorker, DecodeWorker):
 
     def emit(self, job, token):
         req = job["req"]
-        if not req.output_ids or not req.num_computed_tokens % self.block:
+        first = req.num_tokens == req.prompt_len
+        if first or not req.num_computed_tokens % self.block:
             self.kv.publish(req, req.num_computed_tokens)
-        if req.output_ids:
+        if not first:
             self.stall("progress", req.request_id)
         super().emit(job, token)
 
@@ -541,8 +551,9 @@ class V2Decode(CacheWorker, DecodeWorker):
             for i, page in enumerate(req.block_ids):
                 state[page] = PageState(kv.ref_cnt[page], kv.backed(page)
                                         or i*self.block >= req.num_computed_tokens, kv.busy(page))
-            remaining = max(0, req.params.max_tokens - len(req.output_ids)) if cfg.recovery_wait_weight else None
-            active.append(Active(rid, len(req.output_ids), req.prompt_len, req.block_ids,
+            generated = req.num_tokens - req.prompt_len
+            remaining = max(0, req.params.max_tokens - generated) if cfg.recovery_wait_weight else None
+            active.append(Active(rid, generated, req.prompt_len, req.block_ids,
                                  needs.get(rid, 0), rid in protected, remaining=remaining))
         plan = choose_victims(active, state, deficit, joint=cfg.variant in ("C", "D"),
                               G=cfg.cost_reference, lam=cfg.cost_weight, t_step=self.t_step,
@@ -800,7 +811,7 @@ class V2Decode(CacheWorker, DecodeWorker):
 
     def prefetch_waiting(self):
         if self.waiting:
-            self.kv.prefetch([self.jobs[r]["req"] for r in list(self.waiting)[:self.cfg.prefetch_k]],
+            self.kv.prefetch([self.jobs[r]["req"] for r in islice(self.waiting, self.cfg.prefetch_k)],
                              self.cfg.prefetch_k, reserved=self.prefetch_reserved())
 
     def submit(self):

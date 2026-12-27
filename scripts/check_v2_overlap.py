@@ -17,7 +17,7 @@ def require(condition, message):
 
 
 @torch.inference_mode()
-def run(model):
+def run(model, input_staging="legacy"):
     block = 256
     runner = ModelRunner(Config(model=model, max_model_len=16384, max_num_seqs=8,
                                 block_size=block, max_num_batched_tokens=1024,
@@ -90,6 +90,8 @@ def run(model):
         return first, outputs, valid_kv(requests, positions)
 
     serial = replay(False)
+    runner.packed_prefill = input_staging in ("prefill", "both")
+    runner.persistent_decode = input_staging in ("decode", "both")
     chained = replay(True)
     require(serial[0] == chained[0], "Prefill tokens differ")
     for step, ((want, ref), (got, scores)) in enumerate(zip(serial[1], chained[1]), 1):
@@ -101,7 +103,7 @@ def run(model):
                 f"Logit bytes differ at step {step}")
     require(torch.equal(serial[2], chained[2]), "Valid KV bytes differ")
     count = sum(map(len, schedule))
-    return dict(model=model, gpu=torch.cuda.get_device_name(), schedule=schedule, graph_buckets=buckets,
+    return dict(model=model, input_staging=input_staging, gpu=torch.cuda.get_device_name(), schedule=schedule, graph_buckets=buckets,
                 steps=len(schedule), exact_prefill_tokens=len(lengths), exact_greedy_tokens=count,
                 gpu_token_references=count-len(lengths), exact_logit_rows=count,
                 valid_kv_tokens=sum(lengths)+count, kv_bytes_checked=serial[2].numel())
@@ -111,8 +113,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--input-staging", choices=("legacy", "prefill", "decode", "both"), default="legacy")
     args = parser.parse_args()
-    report = run(args.model)
+    report = run(args.model, args.input_staging)
     if args.output:
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
