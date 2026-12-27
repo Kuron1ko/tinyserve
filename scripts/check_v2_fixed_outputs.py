@@ -75,7 +75,7 @@ def collect(off, on, source, switch):
 
 
 def check_plan(plan):
-    if plan["mode"] != MODE or plan["switch"] not in FIXED_SWITCHES:
+    if plan["mode"] != MODE or plan["switch"] not in (*FIXED_SWITCHES, "growth_preemption"):
         raise ValueError("Wrong generation mode or switch")
     cases = plan["cases"]
     for name, case in cases.items():
