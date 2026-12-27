@@ -47,6 +47,37 @@ class CacheTest(unittest.TestCase):
     def _events(self, kind):
         return [e for e in self.events if e["kind"] == kind]
 
+    def test_move_timings_separate_allocation_enqueue_and_poll(self):
+        kv = self.make(cpu_pages=4, pages=4)
+        a = req(tokens=(1, 2))
+        self.write(kv, a)
+        kv.free_request(a)
+        alloc, copy = kv.transfers.host_page, kv.transfers.copy
+
+        def delayed_alloc():
+            self.now += .003
+            return alloc()
+
+        def delayed_copy(*args, **kwargs):
+            self.now += .005
+            return copy(*args, **kwargs)
+
+        kv.transfers.host_page = delayed_alloc
+        kv.transfers.copy = delayed_copy
+        kv.reclaim(kv.total)
+        self.assertFalse(self._events("cache_move"))
+        self.now += .007
+        kv.poll()
+        self.assertEqual(kv.prefetch([req("b", (1, 2))], 1), 1)
+        self.now += .011
+        kv.poll()
+        out, back = self._events("cache_move")
+        for event, host, waiting in ((out, 3, 7), (back, 0, 11)):
+            self.assertAlmostEqual(event["host_alloc_ms"], host)
+            self.assertAlmostEqual(event["copy_submit_ms"], 5)
+            self.assertAlmostEqual(event["submit_to_observed_ms"], waiting)
+            self.assertAlmostEqual(event["elapsed_ms"], host + 5 + waiting)
+
     def test_p_keeps_logits_token_d_can_hit_all(self):
         for role, expected in (("P", 1), ("D", 2)):
             kv = self.make(role=role)

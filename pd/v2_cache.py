@@ -353,10 +353,15 @@ class RadixKV:
         page = node.gpu
         self._changed(node)
         try:
+            host_ms = 0.
             if out:
+                alloc_start = self._clock()
                 node.host = self.transfers.host_page()
+                host_ms = (self._clock() - alloc_start) * 1000
                 self._refresh(node.parent)
+            copy_start = self._clock()
             fence = self.transfers.copy(page, node.host, to_host=out)
+            submitted = self._clock()
         except Exception:
             # On a partial enqueue, ownership cannot be rolled back before
             # the last successfully submitted copy completes.
@@ -375,6 +380,7 @@ class RadixKV:
             raise
 
         def finish():
+            observed = self._clock()
             node.moving = ""
             if out:
                 self._outgoing.remove(node)
@@ -383,6 +389,9 @@ class RadixKV:
             self._totals["writeback_bytes" if out else "promotion_bytes"] += self.page_bytes
             self._log("cache_move", direction="L1->L2" if out else "L2->L1",
                       key=node.key, page=page, bytes=self.page_bytes, reason=reason,
+                      host_alloc_ms=host_ms, copy_submit_ms=(submitted - copy_start) * 1000,
+                      # Includes controller scheduling and polling, not just DMA.
+                      submit_to_observed_ms=(observed - submitted) * 1000,
                       elapsed_ms=(self._clock() - start) * 1000)
             if out and node in self._leaves[1]:
                 self._evict(node, 1, reason)
