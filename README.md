@@ -197,6 +197,21 @@ python tests/smoke_v2_recovery.py --trace artifacts/lab/events.jsonl --output ar
 
 在 `/metrics` 顶层确认两个开关。查看 `workers.D.overlap_lookahead_batches` 和 `workers.D.overlap_future_rows` 判断实际提前提交量。在 `workers.D.cache` 下对比 `kv_history_copy_tasks` 和 `kv_history_copy_pages` 判断合并效果。详见[六组配对实验与复算步骤](docs/V2_OPTIMIZATION.md#d-端重叠调度与多页搬运)。
 
+### 5.2 V2 输入准备和预留上限对照
+
+在第 5 节的 V2 服务启动命令中按需添加以下参数。若使用独立进程启动，只给 `p_server.py` 添加参数，`d_server.py` 会通过 IPC 接收配置。省略时继续使用原来的输入路径和预留量。
+
+| 参数 | 适用范围 | 行为 |
+| --- | --- | --- |
+| `--input-staging legacy` | 默认 | 原输入准备路径 |
+| `--input-staging prefill` | P eager | 合并本批输入、页表和最终行索引，异步上传 |
+| `--input-staging decode` | D CUDA Graph | 复用锁页缓冲和页表行，需 `--decode-execution graph` |
+| `--input-staging both` | P 和 D | 同时开两条路径，需 `--decode-execution graph` |
+| `--cap-headroom 0` | 默认 | 按配置预留，默认 256 token，受剩余上下文限制 |
+| `--cap-headroom 1` | V2 实验组 | 额外限制为至多 `max_tokens - 1` 个 KV 位置，仍按整页分配 |
+
+[逐版结果和复算命令](docs/V2_INPUT_AND_RESERVATION.md)使用 `--input-staging prefill` 做预留开关对照。缩减预留会改变准入时序，V2.0 的 TTFT 有回退，未设为默认。
+
 ## 6. 常见问题
 
 | 现象 | 检查方式 |
