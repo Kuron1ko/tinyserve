@@ -70,6 +70,7 @@ class Config:
     fused_rope: bool = False
     fused_rms: bool = False
     prefill_tiles: bool = False
+    decode_tiles: bool = False
 
 
     def __post_init__(self):
@@ -89,6 +90,8 @@ class Config:
         # set page size as small as possible based on backend
         if self.block_size == 0:
             self.block_size = 256 if self.attention_backend != "torch" else 16
+        if self.decode_tiles and (self.attention_backend != "triton_split_decode" or self.block_size % 64):
+            raise ValueError("decode_tiles requires triton_split_decode with pages aligned to 64 tokens")
 
         if self.attention_backend == "flash_attn" and self.block_size % 256:
             raise ValueError("FlashAttention requires a page size divisible by 256")
@@ -754,6 +757,7 @@ class AttnMetadata:
     # torch_ref uses this directly as kv_len, flash-attn uses cu_seqlens_k.
     seq_lens_cpu: list[int] # [B]
     prefill_tiles: bool = False
+    decode_tiles: bool = False
 
 def torch_ref_attention(
         q,         # [T ]
@@ -1275,7 +1279,8 @@ class ModelRunner:
             cache = self.model.layers[0].self_attn.kv_cache
             warmup(cache[0], cache[1], self.H, self.max_blocks_per_seq,
                    split_decode=self.cfg.attention_backend == "triton_split_decode",
-                   prefill_tiles=getattr(self.cfg, "prefill_tiles", False))
+                   prefill_tiles=getattr(self.cfg, "prefill_tiles", False),
+                   decode_tiles=getattr(self.cfg, "decode_tiles", False))
         
         return num_blocks
 
@@ -1321,7 +1326,8 @@ class ModelRunner:
         if for_graph and self.persistent_decode and batch:
             from pd.decode_inputs import prepare_decode
             n, inputs, qsl, lengths, rows = prepare_decode(self, batch, pad_to, overlap_ids)
-            return n, AttnMetadata(*inputs, n, 1, self.cfg.max_model_len, qsl, lengths), rows
+            return n, AttnMetadata(*inputs, n, 1, self.cfg.max_model_len, qsl, lengths,
+                                   decode_tiles=getattr(self.cfg, "decode_tiles", False)), rows
 
         bs = self.cfg.block_size
 
@@ -1397,6 +1403,7 @@ class ModelRunner:
             max_seq,
             qsl, seq_lens,                                  # host copies for torch_ref
             prefill_tiles=getattr(self.cfg, "prefill_tiles", False),
+            decode_tiles=getattr(self.cfg, "decode_tiles", False),
         )
         return T, meta, logit_rows
 

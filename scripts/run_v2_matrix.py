@@ -75,6 +75,8 @@ def matrix_fused_kernels(config):
             raise ValueError(f"{name} requires a V2 CUDA series")
     if flags["prefill_tiles"] and config.get("attention_backend", "triton") not in ("triton", "triton_split_decode"):
         raise ValueError("prefill_tiles requires Triton paged attention")
+    if flags["decode_tiles"] and config.get("attention_backend") != "triton_split_decode":
+        raise ValueError("decode_tiles requires triton_split_decode")
     return flags
 
 

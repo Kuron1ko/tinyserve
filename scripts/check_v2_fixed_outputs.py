@@ -21,7 +21,7 @@ if not __package__:
 from pd.agentic import token_digest
 from scripts import check_v2_trace_rows as rows
 from scripts.analyze_v2 import read_rows
-from scripts.compare_v2_fixed_io import DEFAULT, IO_SWITCHES, build
+from scripts.compare_v2_fixed_io import DEFAULT, FIXED_SWITCHES, build
 from scripts.prepare_v2_rope_rows import TILES, _check_shape, save
 from scripts.run_v2_matrix import next_attempt, read
 
@@ -51,7 +51,9 @@ def mismatches(folders):
                               shared_source=True, substitute_prefix=True)
             if case.pop("expected") != tokens[:steps+1] or case["turns"][-1]["digest"] != a["input_sha256"]:
                 raise ValueError("Ambiguous trace row")
-            pair[arm] = dict(case, expected_sha256=token_digest(tokens[:steps+1]))
+            cfg = read(folder / "reset.json")["config"]
+            pair[arm] = dict(case, expected_sha256=token_digest(tokens[:steps+1]),
+                             decode_tiles=cfg.get("decode_tiles", 0))
         yield pair
 
 
@@ -73,12 +75,17 @@ def collect(off, on, source, switch):
 
 
 def check_plan(plan):
-    if plan["mode"] != MODE or plan["switch"] not in IO_SWITCHES:
+    if plan["mode"] != MODE or plan["switch"] not in FIXED_SWITCHES:
         raise ValueError("Wrong generation mode or switch")
     cases = plan["cases"]
     for name, case in cases.items():
         base, arm = name.rsplit("/", 1)
         peer = cases.get(base + ("/on" if arm == "off" else "/off"))
+        tiles = case.get("decode_tiles", 0)
+        if type(tiles) is not int or tiles not in (0, 1) or (
+                tiles != (int(arm == "on") if plan["switch"] == "decode_tiles"
+                          else (peer or {}).get("decode_tiles", 0))):
+            raise ValueError("Mismatched decode_tiles mode in paired traces")
         if (arm not in ARMS or not peer or len(peer["decode"]) != len(case["decode"])
                 or case["turns"][-1]["digest"] != peer["turns"][-1]["digest"]
                 or case["expected_sha256"] == peer["expected_sha256"]):
@@ -109,9 +116,17 @@ def verify(plan, model, workload):
                                     max_num_batched_tokens=1024, gpu_memory_utilization=.8))
         runner.allocate_kv_cache()
         select(runner, True, {}, rms=True)
-        if any(c["decode"] for c in cases.values()):
+        # Capture both graph maps on the same model. Prefill remains on
+        # the original P path, even for a one-token final chunk.
+        graphs = {}
+        for flag in sorted({c.get("decode_tiles", 0) for c in cases.values() if c["decode"]}):
+            runner.cfg.decode_tiles = bool(flag)
+            runner.graphs = {}
             runner.capture_cuda_graphs()
+            graphs[flag] = runner.graphs
+        runner.cfg.decode_tiles = False
         for name, case in cases.items():
+            runner.graphs = graphs.get(case.get("decode_tiles", 0), {})
             before = runner.decode_graph_replays
             result = rows.replay(runner, inputs, case, "prefill", prefill_tiles=True)
             if runner.decode_graph_replays - before != len(case["decode"]):
@@ -125,7 +140,7 @@ def verify(plan, model, workload):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--switch", choices=IO_SWITCHES)
+    p.add_argument("--switch", choices=FIXED_SWITCHES)
     for arm in ARMS:
         p.add_argument("--" + arm, nargs=2, type=Path)
     p.add_argument("--source", type=Path)

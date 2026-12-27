@@ -18,10 +18,17 @@ def _paged_decode(Q, K, V, O, QSL, CUK, BT,
                   BTS: tl.constexpr, H: tl.constexpr, GROUP: tl.constexpr,
                   D: tl.constexpr, PAGE: tl.constexpr, SCALE: tl.constexpr,
                   BD: tl.constexpr, BN: tl.constexpr,
-                  PART_TOKENS: tl.constexpr = 0):
+                  PART_TOKENS: tl.constexpr = 0, PAGE_ALIGNED: tl.constexpr = False):
     req, head = tl.program_id(0), tl.program_id(1)
-    row = tl.load(QSL + req)
     length = tl.load(CUK + req + 1) - tl.load(CUK + req)
+    if PAGE_ALIGNED:
+        tl.static_assert(PART_TOKENS > 0)
+        tl.static_assert(PART_TOKENS % BN == 0)
+        tl.static_assert(PAGE % BN == 0)
+        # The merge masks empty partitions, including stale graph scratch.
+        if tl.program_id(2) * PART_TOKENS >= length:
+            return
+    row = tl.load(QSL + req)
     kv_head = head // GROUP
     dim = tl.arange(0, BD)
     q = tl.load(Q + row * QS0 + head * QS1 + dim, dim < D, 0).to(tl.float32)
@@ -37,15 +44,24 @@ def _paged_decode(Q, K, V, O, QSL, CUK, BT,
     for start in range(begin, end, BN):
         pos = start + tl.arange(0, BN)
         valid = pos < length
-        page = tl.load(BT + req * BTS + pos // PAGE, valid, 0)
-        k = tl.load(K + page[:, None] * KP + (pos % PAGE)[:, None] * KT
+        if PAGE_ALIGNED:
+            # start < length and both partition and page boundaries align
+            # with BN. A partial final tile still has a valid scalar page ID.
+            block = tl.load(BT + req * BTS + start // PAGE)
+            k_base = K + block * KP
+            v_base = V + block * VP
+        else:
+            page = tl.load(BT + req * BTS + pos // PAGE, valid, 0)
+            k_base = K + page[:, None] * KP
+            v_base = V + page[:, None] * VP
+        k = tl.load(k_base + (pos % PAGE)[:, None] * KT
                     + kv_head * KH + dim[None, :], valid[:, None] & (dim[None, :] < D), 0)
         score = tl.sum(k.to(tl.float32) * q[None, :], 1) * (SCALE * 1.4426950408889634)
         score = tl.where(valid, score, -float("inf"))
         new_max = tl.maximum(maximum, tl.max(score, 0))
         alpha = tl.exp2(maximum - new_max)
         weight = tl.exp2(score - new_max)
-        v = tl.load(V + page[:, None] * VP + (pos % PAGE)[:, None] * VT
+        v = tl.load(v_base + (pos % PAGE)[:, None] * VT
                     + kv_head * VH + dim[None, :], valid[:, None] & (dim[None, :] < D), 0)
         acc = acc * alpha + tl.sum(weight[:, None] * v.to(tl.float32), 0)
         denom = denom * alpha + tl.sum(weight, 0)
@@ -181,7 +197,9 @@ def paged_attention(q, k_cache, v_cache, meta, scale, *, split_decode=False, spl
             meta.block_table.stride(0), h, h // hkv, d, k_cache.shape[1], scale,
             triton.next_power_of_2(d))
     if use_parts:
-        _paged_decode[(meta.num_seqs, h, parts)](*args, BN=64, PART_TOKENS=partition_tokens, num_warps=4)
+        aligned = bool(getattr(meta, "decode_tiles", False) and k_cache.shape[1] % 64 == 0)
+        _paged_decode[(meta.num_seqs, h, parts)](
+            *args, BN=64, PART_TOKENS=partition_tokens, PAGE_ALIGNED=aligned, num_warps=4)
         _merge_decode_parts[(meta.num_seqs, h)](
             partial, out, meta.query_start_loc, meta.cu_seqlens_k, h, d, parts,
             partition_tokens, triton.next_power_of_2(d), triton.next_power_of_2(parts), num_warps=4)
@@ -197,14 +215,15 @@ def paged_attention(q, k_cache, v_cache, meta, scale, *, split_decode=False, spl
     return out
 
 
-def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False, prefill_tiles=False):
+def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False, prefill_tiles=False,
+           decode_tiles=False):
     """Compile both paths before accepting requests, using the read-only null page."""
     from types import SimpleNamespace
     q = torch.zeros((2, query_heads, k_cache.shape[-1]), dtype=k_cache.dtype, device=k_cache.device)
     lengths = torch.tensor([0, 2], dtype=torch.int32, device=q.device)
     meta = SimpleNamespace(query_start_loc=lengths, cu_seqlens_k=lengths,
         block_table=torch.zeros((1, table_width), dtype=torch.int32, device=q.device),
-        num_seqs=1, max_query_len=2, max_seq_len=2)
+        num_seqs=1, max_query_len=2, max_seq_len=2, decode_tiles=decode_tiles)
     paged_attention(q, k_cache, v_cache, meta, q.shape[-1] ** -0.5)
     if prefill_tiles:
         # A larger grid is sufficient to specialize the same kernel while

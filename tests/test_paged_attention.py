@@ -79,6 +79,48 @@ def dense_oracle(q, meta, dense):
 
 @unittest.skipUnless(GPU, "CUDA and Triton required")
 class PagedAttentionTests(unittest.TestCase):
+    def test_decode_tiles_replay_long_and_short_at_same_graph_addresses(self):
+        from paged_attention import paged_attention
+        lengths = (1, 63, 64, 65, 255, 256, 257, 511, 512, 513, 8193, 16384)
+        q, k, v, meta, dense = make_case([(1, n) for n in lengths])
+        args = (q, k, v, meta, q.shape[-1] ** -.5)
+        graph = torch.cuda.CUDAGraph()
+        meta.decode_tiles = True
+        paged_attention(*args, split_decode=True)
+        with torch.cuda.graph(graph):
+            out = paged_attention(*args, split_decode=True)
+        # Swap rows twice so previously nonempty output partitions become
+        # empty and then live again, without recapturing the 16K bound.
+        for _ in range(3):
+            graph.replay()
+            meta.decode_tiles = False
+            ref = paged_attention(*args, split_decode=True)
+            self.assertTrue(torch.equal(out.view(torch.uint8), ref.view(torch.uint8)))
+            torch.testing.assert_close(out.float(), dense_oracle(q, meta, dense), atol=8e-3, rtol=2e-2)
+            dense.reverse()
+            meta.block_table.copy_(meta.block_table.flip(0))
+            cu = meta.cu_seqlens_k
+            cu.copy_(cu[-1] - cu.flip(0))
+
+    def test_decode_tiles_dispatch_and_fallback(self):
+        import paged_attention as pa
+        for page, bound, expected in ((64, 4096, True), (256, 16384, True),
+                                      (96, 16384, False), (16, 4096, False), (256, 768, False)):
+            with self.subTest(page=page, bound=bound):
+                q, k, v, meta, dense = make_case([(1, 257), (1, 513)], page_size=page,
+                                                heads=6, kv_heads=1, dim=96, dtype=torch.float16)
+                meta.max_seq_len = bound
+                args = (q, k, v, meta, q.shape[-1] ** -.5)
+                default = pa.paged_attention(*args, split_decode=True)
+                meta.decode_tiles = True
+                with patch.object(pa, "_paged_decode") as kernel, patch.object(pa, "_merge_decode_parts"):
+                    pa.paged_attention(*args, split_decode=True)
+                    kwargs = kernel.__getitem__.return_value.call_args.kwargs
+                    self.assertEqual(kwargs.get("PAGE_ALIGNED", False), expected)
+                actual = pa.paged_attention(*args, split_decode=True)
+                self.assertTrue(torch.equal(actual.view(torch.uint8), default.view(torch.uint8)))
+                torch.testing.assert_close(actual.float(), dense_oracle(q, meta, dense), atol=8e-3, rtol=2e-2)
+
     def test_split_16k_graph_bound_with_short_rows_and_incomplete_last_part(self):
         from paged_attention import paged_attention
         q, k, v, meta, dense = make_case([(1, n) for n in (1, 511, 512, 513, 8193, 16059, 16384)])

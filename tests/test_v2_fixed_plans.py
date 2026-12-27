@@ -47,6 +47,18 @@ class FixedPlansTests(unittest.TestCase):
             plans(active, str(self.source), flag)
 
     @patch("builtins.print")
+    def test_decode_kernel_isolated_on_a_progress_matrix(self, _):
+        flag = "prefill_history_progress"
+        original = plans(self.design, self.source.as_posix(), flag)
+        main(self.args + ["--io-switch", flag, "--decode-tiles"])
+        for key, control in original.items():
+            changed = read(self.out / key)
+            self.assertEqual(changed, dict(control, decode_tiles=1))
+            self.assertEqual(len(list(jobs(changed))), 25)
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            plans(dict(self.design, decode_tiles=1), str(self.source), decode_tiles=True)
+
+    @patch("builtins.print")
     def test_rounds_rotate_reverse_and_pass_identical_due_time_source(self, _):
         main(self.args)
         self.assertEqual({p.name for p in self.out.iterdir()}, {"fixedAll01.json", "fixedAll23.json"})

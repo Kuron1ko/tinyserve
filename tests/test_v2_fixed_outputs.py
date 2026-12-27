@@ -30,6 +30,13 @@ class FixedOutputTests(unittest.TestCase):
             plan = dict(mode=MODE, switch="prefill_history_progress", plan_sha256="plan",
                         cases={"fixed01/B/0/"+k: v for k,v in pair.items()})
             check_plan(plan)
+            with self.assertRaisesRegex(ValueError, "decode_tiles"):
+                check_plan(dict(plan, switch="decode_tiles"))
+            pair["on"]["decode_tiles"] = 1
+            check_plan(dict(plan, switch="decode_tiles"))
+            with self.assertRaisesRegex(ValueError, "decode_tiles"):
+                check_plan(plan)
+            pair["on"]["decode_tiles"] = 0
             for i, arm in enumerate(("off", "on")):
                 self.assertEqual(pair[arm]["expected_sha256"], token_digest([10,11+i]))
                 self.assertEqual(pair[arm]["substituted_d_pages"], 1)

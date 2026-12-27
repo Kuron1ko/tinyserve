@@ -95,6 +95,9 @@ class FixedReuseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reuse_evicted_pages"):
                 inspect(folder, 0, 0)
             inspect(folder, 0, 0, "prefill_history_progress")
+            inspect(folder, 0, 0, "decode_tiles")
+            with self.assertRaisesRegex(ValueError, "decode_tiles"):
+                inspect(folder, 1, 0, "decode_tiles")
             with self.assertRaisesRegex(ValueError, "prefill_history_progress"):
                 inspect(folder, 1, 0, "prefill_history_progress")
             for path in (base / "on").glob("*/fixed*/s0/*/*/results.summary.json"):

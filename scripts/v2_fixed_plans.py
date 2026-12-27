@@ -17,9 +17,10 @@ from pd.agentic import encode
 from scripts.run_v2_matrix import jobs, read
 
 IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
+FIXED_SWITCHES = (*IO_SWITCHES, "decode_tiles")
 
 
-def plans(matrix, fixed_arrivals, io_switch=None):
+def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -27,6 +28,10 @@ def plans(matrix, fixed_arrivals, io_switch=None):
             or 0 not in suites[0]["seeds"] or "fixed_arrivals" in suites[0]):
         raise ValueError("Expected the original five-version GPU matrix on port 21301 with seed 0")
     suite = suites[0]
+    if decode_tiles:
+        if matrix.get("decode_tiles", 0):
+            raise ValueError("Start from a control matrix with decode_tiles disabled")
+        matrix = dict(matrix, decode_tiles=1)
     if io_switch is not None:
         settings = matrix.get("settings", {})
         if (io_switch not in IO_SWITCHES or any(settings.get(k, 0) for k in IO_SWITCHES)
@@ -68,9 +73,10 @@ def main(argv=None):
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--fixed-arrivals", required=True, help="Closed-loop results.jsonl with its summary")
     parser.add_argument("--io-switch", choices=IO_SWITCHES, help="Enable one implementation switch for all rounds")
+    parser.add_argument("--decode-tiles", action="store_true", help="Capture page-aligned split Decode on D")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch)
+    designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}
     for name, design in designs.items():

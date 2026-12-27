@@ -206,10 +206,12 @@ def build_parser(description=__doc__):
     parser.add_argument("--prefill-history-progress", type=int, choices=(0, 1),
                         default=defaults.prefill_history_progress,
                         help="Poll an active P history drain during eager prefill (V2 only, default: 0)")
+    tile_help = {"prefill_tiles": "Use wider Triton prefill tiles on P for long queries (default: 0)",
+                 "decode_tiles": "Use page-aligned split Decode on D, fixed at launch (default: 0)"}
     for name in KERNEL_FLAGS:
         parser.add_argument("--" + name.replace("_", "-"), type=int, choices=(0, 1),
-                            default=getattr(defaults, name), help=("Use wider Triton prefill tiles on P for long queries (default: 0)"
-                                  if name == "prefill_tiles" else "V2 CUDA kernel on P and D, fixed at launch"))
+                            default=getattr(defaults, name),
+                            help=tile_help.get(name, "V2 CUDA kernel on P and D, fixed at launch"))
     excluded = {*KERNEL_FLAGS, "model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
                 "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom", "l2_recency", "l2_lru",
                 "prefill_history_progress"}

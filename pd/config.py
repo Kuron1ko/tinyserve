@@ -4,7 +4,7 @@ import math
 
 COST_POLICIES = ("fifo_cost", "fifo_wait_cost")
 PREFILL_POLICIES = ("mixed", "fifo", "adaptive", "fifo_slack", *COST_POLICIES)
-KERNEL_FLAGS = ("fused_rope", "fused_rms", "prefill_tiles")
+KERNEL_FLAGS = ("fused_rope", "fused_rms", "prefill_tiles", "decode_tiles")
 
 
 @dataclass(frozen=True)
@@ -78,6 +78,7 @@ class PDConfig:
     l2_lru: int = 0  # V2.3 only, retain weighted L1 and use leaf LRU on L2
     prefill_tiles: int = 0  # P only, fixed at launch
     fused_rms: int = 0  # Fixed at launch on both workers, like fused_rope
+    decode_tiles: int = 0  # D only, fixed before graph capture
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -124,6 +125,8 @@ class PDConfig:
                 raise ValueError(f"{name} must be 0 or 1 and requires V2 CUDA attention when enabled")
         if self.prefill_tiles and self.attention_backend not in ("triton", "triton_split_decode"):
             raise ValueError("prefill_tiles requires Triton paged attention")
+        if self.decode_tiles and (self.attention_backend != "triton_split_decode" or self.block_size % 64):
+            raise ValueError("decode_tiles requires triton_split_decode with pages aligned to 64 tokens")
         if (type(self.l2_recency) is not int or self.l2_recency not in (0, 1)
                 or (self.variant != "D" and self.l2_recency)):
             raise ValueError("l2_recency must be 0 or 1 and requires V2.3 (variant D) when enabled")
