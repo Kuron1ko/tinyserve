@@ -8,6 +8,14 @@ from scripts import v2_series
 
 
 class SeriesModeTests(unittest.TestCase):
+    def test_backend_is_a_launch_setting(self):
+        self.assertEqual(v2_series.decode_mode({"attention_backend": "triton_split_decode"}), "eager")
+        for cfg in ({"attention_backend": "unknown"},
+                    {"suites": [{"attention_backend": "triton"}]},
+                    {"settings": {"attention_backend": "triton"}}):
+            with self.assertRaisesRegex(ValueError, "attention_backend"):
+                v2_series.decode_mode(cfg)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -42,6 +50,8 @@ class SeriesModeTests(unittest.TestCase):
                        "suites": [{"name": "probe", "variants": [variant]}]}
                 if explicit:
                     cfg["decode_execution"] = explicit
+                if explicit == "graph":
+                    cfg["attention_backend"] = "triton_split_decode"
                 mode = explicit or "eager"
                 metrics = {"workers": {"P": {"decode_execution": "eager"},
                                        "D": {"decode_execution": mode, "decode_graph_replays": 14 if mode == "graph" else 0}}}
@@ -52,6 +62,8 @@ class SeriesModeTests(unittest.TestCase):
                     cmd = record["command"]
                     self.assertEqual(cmd, popen.call_args.args[0])
                     self.assertEqual(cmd[cmd.index("--decode-execution") + 1], mode)
+                    self.assertEqual(cmd[cmd.index("--attention-backend") + 1],
+                                     cfg.get("attention_backend", "triton"))
                     self.assertEqual(cmd[cmd.index("--host") + 1], "127.0.0.1")
                     self.assertEqual("--experiment-reset" in cmd, variant != "V1")
                     self.assertEqual(record["decode_execution"], mode)

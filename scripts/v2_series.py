@@ -18,6 +18,10 @@ from scripts.run_v2_matrix import jobs, next_attempt, read, run
 def decode_mode(config):
     # The runner captures CUDA graphs at startup. /v2/reset only changes policy.
     suites = config.get("suites", [])
+    if ("attention_backend" in config.get("settings", {})
+            or any("attention_backend" in s or "attention_backend" in s.get("settings", {}) for s in suites)
+            or config.get("attention_backend", "triton") not in ("triton", "triton_split_decode")):
+        raise ValueError("Set attention_backend to triton or triton_split_decode at matrix top level")
     if ("decode_execution" in config.get("settings", {})
             or any("decode_execution" in s or "decode_execution" in s.get("settings", {}) for s in suites)):
         raise ValueError("Set decode_execution only at matrix top level, outside suites and reset settings")
@@ -59,7 +63,8 @@ def server(config, devices, variant, logdir):
     trace = logdir / "events.jsonl"
     cmd = [sys.executable, "-u", "pd_server.py", "--devices", "0,1", "--host", url.hostname, "--port", str(url.port),
            "--model", config["model"], "--variant", variant, "--transport", "nccl",
-           "--attention-backend", "triton", "--kv-page-copy", "triton", "--decode-execution", mode,
+           "--attention-backend", config.get("attention_backend", "triton"),
+           "--kv-page-copy", "triton", "--decode-execution", mode,
            "--prefill-chunk-tokens", "512", "--max-batched-tokens", "1024",
            "--max-num-seqs", "16", "--max-model-len", "16384", "--reserve-timing", "admission",
            "--trace", str(trace)]

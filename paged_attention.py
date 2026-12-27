@@ -151,9 +151,10 @@ def paged_attention(q, k_cache, v_cache, meta, scale, *, split_decode=False, spl
     if meta.num_seqs == 0 or q.shape[0] == 0:
         return out
     # With a single request/head CTA the context scan is entirely serial in
-    # 64-token tiles. The optional two-pass path exposes independent 256-token
-    # partitions. Bound scratch and reduction width on very long contexts.
-    partition_tokens = 256
+    # 64-token tiles. A graph uses the configured length bound at capture.
+    # At 16K a fixed 256-token split creates 64 parts and silently falls
+    # back to serial decode. Keep the same 32-part scratch/merge bound.
+    partition_tokens = 512 if meta.max_seq_len > 8192 else 256
     parts = 1
     if split_decode and meta.max_query_len == 1:
         # A second eager launch costs more than it saves for short contexts.
@@ -200,5 +201,9 @@ def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False):
         for parts in (4, 8, 9, 16, 17, 32):
             if (parts - 1) * 256 < table_width * k_cache.shape[1]:
                 meta.max_seq_len = parts * 256
+                paged_attention(q[:1], k_cache, v_cache, meta, q.shape[-1] ** -0.5, split_decode=True)
+        if table_width * k_cache.shape[1] > 8192:
+            for parts in (17, 32):
+                meta.max_seq_len = parts * 512
                 paged_attention(q[:1], k_cache, v_cache, meta, q.shape[-1] ** -0.5, split_decode=True)
     torch.cuda.synchronize(q.device)

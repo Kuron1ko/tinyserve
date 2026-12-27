@@ -79,6 +79,19 @@ def dense_oracle(q, meta, dense):
 
 @unittest.skipUnless(GPU, "CUDA and Triton required")
 class PagedAttentionTests(unittest.TestCase):
+    def test_split_16k_graph_bound_with_short_rows_and_incomplete_last_part(self):
+        from paged_attention import paged_attention
+        q, k, v, meta, dense = make_case([(1, n) for n in (1, 511, 512, 513, 8193, 16059, 16384)])
+        reference = dense_oracle(q, meta, dense)
+        for _ in range(2):
+            out = paged_attention(q, k, v, meta, q.shape[-1] ** -.5, split_decode=True)
+        torch.testing.assert_close(out.float(), reference, atol=8e-3, rtol=2e-2)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = paged_attention(q, k, v, meta, q.shape[-1] ** -.5, split_decode=True)
+        graph.replay()
+        torch.testing.assert_close(captured.float(), reference, atol=8e-3, rtol=2e-2)
+
     def test_split_decode_matches_dense_for_uneven_contexts_and_head_dims(self):
         from serve import ATTENTION_BACKENDS
         split = ATTENTION_BACKENDS["triton_split_decode"]
