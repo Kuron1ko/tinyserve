@@ -1,6 +1,12 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from scripts.analyze_v2_reuse_distance import replay, summarize
+from pd.agentic import encode
+from scripts.analyze_v2_reuse_distance import build, replay, summarize
+from scripts.run_v2_matrix import read
+from tests.test_v2_trials import make_matrix
 
 
 def location(t, level, version, present=True):
@@ -24,6 +30,42 @@ def report(events, arrival=4., reusable=1):
 
 
 class ReuseDistanceTests(unittest.TestCase):
+    def test_template_pools_only_matching_seeds_and_preserves_literal_selection(self):
+        with TemporaryDirectory() as tmp, patch("scripts.analyze_v2_reuse_distance.validate_prefix"):
+            root = Path(tmp)
+            make_matrix(root, [("cap0off", 0, 0), ("cap0on", 0, 1), ("cap12on", 12, 1)],
+                        variant="D", service=dict(block_size=4))
+            for seed in (0, 12):
+                folder = root / f"cap{seed}on" / f"s{seed}" / "D" / "attempt_001"
+                cfg = read(folder / "reset.json")["config"]
+                path = folder / "results.jsonl"
+                path.write_bytes(encode(dict(read(path), reusable_pages=1)))
+                trace = [dict(kind="config", config=cfg), dict(kind="request", rid="r", time=4),
+                         location(0, 2, 1), *evict(1, 2, 1), demand(5+seed),
+                         dict(kind="prefill_step", role="P", rid="r", start=0, tokens=4)]
+                (folder / "events.jsonl").write_bytes(b"\n".join(map(encode, trace)))
+            data = build([root], "cap{seed}on")["D"]
+            self.assertEqual(set(data["seeds"]), {0, 12})
+            totals = data["totals"]["P.L2_last_local"]
+            self.assertEqual((totals["evictions"], totals["strict_requests"]), (2, 2))
+            self.assertEqual(totals["strict_lookup_s"]["p50"], 10)
+            self.assertEqual(data["seeds"][0], build([root], "cap0on", ["D"])["D"]["totals"])
+            path = folder / "results.summary.json"
+            path.write_bytes(encode(dict(read(path), workload=dict(data_sha256="other"))))
+            with self.assertRaisesRegex(ValueError, "workload changed"):
+                build([root], "cap{seed}on", ["D"])
+
+    def test_template_rejects_wrong_seed_empty_selection_and_mixed_settings(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_matrix(root, [("cap0on", 0, 1), ("cap1on", 1, 0), ("cap2off", 3, 0)])
+            for pattern, error in (("cap{seed}on", "design"), ("cap{seed}off", "matching seed"),
+                                   ("cap{seed}control", "No matching")):
+                with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, error):
+                    build([root], pattern)
+            with self.assertRaisesRegex(ValueError, "one root"):
+                build([root, root], "cap{seed}off")
+
     def test_reload_and_second_drop_do_not_double_count_a_hit(self):
         def reload(t, version, reason):
             return [location(t, 1, version), dict(kind="cache_move", role="P", key="k", time=t,

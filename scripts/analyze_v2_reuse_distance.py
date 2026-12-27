@@ -9,6 +9,7 @@ import argparse
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
+import re
 import sys
 
 if not __package__:
@@ -136,11 +137,45 @@ def summarize(records):
     return report
 
 
-def build(roots, suite="gpu", versions=("C", "D")):
-    matrix = load_matrix(roots, versions, [suite], merge_seeds=True)[suite]
+def _matrix(roots, suite, versions):
+    if "{seed}" not in suite:
+        return load_matrix(roots, versions or ("C", "D"), [suite], merge_seeds=True)[suite]
+    if len(roots) != 1 or suite.count("{seed}") != 1:
+        raise ValueError("Use one root and one {seed} placeholder")
+    root = roots[0]
+    left, right = suite.split("{seed}")
+    pattern = re.compile(re.escape(left) + r"(-?\d+)" + re.escape(right))
+    names, design, defaults = {}, None, None
+    for row in read(root / "matrix.json")["suites"]:
+        match = pattern.fullmatch(row["name"])
+        if not match:
+            continue
+        seed = int(match[1])
+        if row.get("seeds", [0]) != [seed] or str(seed) != match[1] or seed in names:
+            raise ValueError(f"Expected one matching seed in {row['name']}")
+        conditions = {k: v for k, v in row.items() if k not in ("name", "variants", "seeds")}
+        if design is not None and conditions != design:
+            raise ValueError(f"Workload design changed between seeds for {suite}")
+        design = conditions
+        names[seed] = row["name"]
+        available = [v for v in ("C", "D") if v in row["variants"]]
+        if not versions and defaults is not None and defaults != available:
+            raise ValueError(f"Version set changed between seeds for {suite}")
+        defaults = available
+    versions = versions or defaults
+    if not names or not versions:
+        raise ValueError(f"No matching suites or versions for {suite}")
+    groups = load_matrix(roots, versions, list(names.values()))
+    return dict(versions=versions, roots_by_seed=dict.fromkeys(names, root),
+                runs={s: groups[name]["runs"][s] for s, name in names.items()})
+
+
+def build(roots, suite="gpu", versions=None):
+    matrix = _matrix(roots, suite, versions)
     report = {}
-    for version in versions:
+    for version in matrix["versions"]:
         records, seeds = [], {}
+        signature = None
         for seed, variants in matrix["runs"].items():
             folder = Path(matrix["roots_by_seed"][seed]) / variants[version]["directory"]
             events = read_rows(folder / "events.jsonl")
@@ -149,6 +184,15 @@ def build(roots, suite="gpu", versions=("C", "D")):
             if header["kind"] != "config" or header["config"] != cfg or cfg["variant"] != version:
                 raise ValueError(f"Wrong trace in {folder}")
             events, results = list(events), list(read_rows(folder / "results.jsonl"))
+            if "{seed}" in suite:
+                # load_matrix compares these within each concrete suite only.
+                summary = read(folder / "results.summary.json")
+                current = (cfg, summary["workload"]["data_sha256"], summary["slo"],
+                           sorted((r["client_id"], r["input_sha256"], r["requested_output_tokens"])
+                                  for r in results))
+                if signature is not None and signature != current:
+                    raise ValueError(f"Settings or workload changed between seeds in {folder}")
+                signature = current
             validate_prefix(events, read(folder / "results.plan.json")["entries"], results, cfg["block_size"])
             rows = replay(events, results, cfg["block_size"])
             seeds[seed] = summarize(rows)
@@ -160,8 +204,8 @@ def build(roots, suite="gpu", versions=("C", "D")):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", type=Path, nargs="+")
-    parser.add_argument("--suite", default="gpu")
-    parser.add_argument("--versions", nargs="+", default=["C", "D"])
+    parser.add_argument("--suite", default="gpu", help="Literal name or single-root pattern, e.g. recency{seed}on")
+    parser.add_argument("--versions", nargs="+", help="Default C D, restricted to available versions for patterns")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     data = json.dumps(build(args.roots, args.suite, args.versions), indent=2, allow_nan=False)
