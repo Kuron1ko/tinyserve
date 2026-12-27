@@ -4,7 +4,7 @@ import math
 
 COST_POLICIES = ("fifo_cost", "fifo_wait_cost")
 PREFILL_POLICIES = ("mixed", "fifo", "adaptive", "fifo_slack", *COST_POLICIES)
-KERNEL_FLAGS = ("fused_rope", "fused_rms", "prefill_tiles", "decode_tiles", "decode_qkv")
+KERNEL_FLAGS = ("fused_rope", "fused_rms", "prefill_tiles", "decode_tiles", "decode_qkv", "history_scatter4")
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,7 @@ class PDConfig:
     reuse_staged_prefix: int = 0  # D: reuse a validated prefix when promoting staged KV
     reuse_staging_refusal: int = 0
     overlap_schedule: int = 0  # V2 D controller overlaps scheduling with graph execution
+    history_scatter4: int = 0  # D H2D only, one scatter per full four-page task
     history_batch_pages: int = 1  # Maximum D history pages per transfer task
     input_staging: str = "legacy"  # Controls input assembly only, independent of PD scheduling
     cap_headroom: int = 0  # 1 limits reservation to the declared output's KV requirements
@@ -125,6 +126,9 @@ class PDConfig:
             if (type(flag) is not int or flag not in (0, 1)
                     or flag and (self.variant == "V1" or self.attention_backend == "torch")):
                 raise ValueError(f"{name} must be 0 or 1 and requires V2 CUDA attention when enabled")
+        if self.history_scatter4 and (self.history_batch_pages != 4 or
+                                      self.kv_page_copy not in ("triton", "triton_cached")):
+            raise ValueError("history_scatter4 requires four-page history batches and Triton page copies")
         if self.prefill_tiles and self.attention_backend not in ("triton", "triton_split_decode"):
             raise ValueError("prefill_tiles requires Triton paged attention")
         if self.decode_tiles and (self.attention_backend != "triton_split_decode" or self.block_size % 64):

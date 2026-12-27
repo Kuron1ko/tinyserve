@@ -121,8 +121,12 @@ class RadixKV:
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
                  reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False,
-                 history_batch_pages=1, l2_recency=False, l2_lru=False, prefill_history_progress=False):
-        self.transfers = PageTransfers(caches, copier=page_copier)
+                 history_batch_pages=1, l2_recency=False, l2_lru=False, prefill_history_progress=False,
+                 history_scatter4=False):
+        self.transfers = PageTransfers(caches, copier=page_copier, scatter4=history_scatter4)
+        if history_scatter4 and (role != "D" or not history or history_batch_pages != 4
+                                 or not self.transfers.scatter4):
+            raise ValueError("history_scatter4 requires a D history pool with four-page Triton transfers")
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
         self.block_size = first.shape[2]
@@ -1100,6 +1104,7 @@ class RadixKV:
 
     def stats(self):
         return {
+            "kv_history_scatter4_calls": self.transfers.scatter4_calls,
             "kv_gpu_idle": len(self._idle[1]), "kv_cpu_idle": len(self._idle[2]),
             "kv_gpu_available": self.available, "kv_host_free": self.host_free,
             "kv_host_history": self._host.history, "kv_host_claimed": self._host.external,

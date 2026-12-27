@@ -211,6 +211,7 @@ def build_parser(description=__doc__):
                         help="Reuse a validated D prefix for staged KV (B/C/D, default: 0)")
     tile_help = {"prefill_tiles": "Use wider Triton prefill tiles on P for long queries (default: 0)",
                  "decode_tiles": "Use page-aligned split Decode on D, fixed at launch (default: 0)",
+                 "history_scatter4": "Scatter each full four-page D history upload in one launch (default: 0)",
                  "decode_qkv": "Pack Qwen2 QKV for 2/4-row D graphs with fused RoPE (default: 0)"}
     for name in KERNEL_FLAGS:
         parser.add_argument("--" + name.replace("_", "-"), type=int, choices=(0, 1),

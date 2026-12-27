@@ -9,6 +9,8 @@ For reuse_staged_prefix, wire_bytes sums all P transfers including direct
 GPU grants, page padding and separately listed rebuilds. wire_valid_bytes
 counts just the uncached prompt tokens. d2h_bytes and h2d_bytes are staging
 copies, excluding history traffic. cpu_pages counts newly reserved host pages.
+history_batch_pages compares 1 vs 4 with legacy scatter. history_scatter4
+compares legacy vs fused scatter at a fixed four pages per history task.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -24,7 +26,7 @@ from scripts.analyze_v2_prefetch import Prefetch
 from scripts.compare_v2_fixed import CORE, DEFAULT, build as fixed
 from scripts.compare_v2_latency import aggregate
 from scripts.run_v2_matrix import next_attempt, read
-from scripts.v2_fixed_plans import FIXED_SWITCHES
+from scripts.v2_fixed_plans import FIXED_SWITCHES, HISTORY_PAGES, HISTORY_SCATTER
 
 
 STAGING = "reuse_staged_prefix"
@@ -145,16 +147,26 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     if switch not in FIXED_SWITCHES:
         raise ValueError("Unexpected implementation switch")
     # Controls recorded before these options existed used their disabled paths.
-    for name in ("prefill_history_progress", "decode_tiles", "decode_qkv", "reuse_staged_prefix"):
+    for name in ("prefill_history_progress", "decode_tiles", "decode_qkv", "reuse_staged_prefix", HISTORY_SCATTER):
         cfg.setdefault(name, 0)
+    pages = cfg.setdefault(HISTORY_PAGES, 1)
+    if type(pages) is not int or pages < 1:
+        raise ValueError("Invalid history_batch_pages in reset configuration")
     for name in FIXED_SWITCHES:
+        if name == HISTORY_PAGES:
+            continue
         flag = cfg.get(name, 0)
         if type(flag) is not int or flag not in (0, 1):
             raise ValueError(f"Invalid {name} in reset configuration")
+    if (switch == HISTORY_SCATTER or cfg[HISTORY_SCATTER]) and pages != 4:
+        raise ValueError("history_scatter4 requires history_batch_pages=4 on both sides")
+    if switch == HISTORY_PAGES and cfg[HISTORY_SCATTER]:
+        raise ValueError("history_batch_pages requires history_scatter4=0 on both sides")
     elision = cfg.get("reuse_evicted_pages", 0)
     flag = cfg.pop(switch, None)
-    if type(flag) is not int or flag != enabled:
-        raise ValueError(f"Expected {switch}=0 off and 1 on")
+    arms = (1, 4) if switch == HISTORY_PAGES else (0, 1)
+    if type(flag) is not int or flag != arms[enabled]:
+        raise ValueError(f"Expected {switch}={arms[0]} off and {arms[1]} on")
     summary = read(folder / "results.summary.json")
     client = {k: v for k, v in summary["config"].items() if k not in ("url", "output", "fixed_arrivals")}
     signature = (cfg, client, summary["workload"], summary["slo"])

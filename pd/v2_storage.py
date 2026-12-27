@@ -122,7 +122,9 @@ class PageTransfers:
     small host transfers. Import and eviction can run concurrently.
     """
 
-    def __init__(self, caches, *, copier=None):
+    def __init__(self, caches, *, copier=None, scatter4=False):
+        if type(scatter4) is not bool:
+            raise ValueError("scatter4 must be a boolean")
         self.caches = tuple(caches)
         first = self.caches[0]
         if first.ndim != 5 or first.shape[0] != 2 or any(
@@ -139,6 +141,12 @@ class PageTransfers:
             raise ValueError("Page copier must address this CUDA pool")
         self.copier = copier
         self._scratch = {}
+        self.scatter4 = False
+        if scatter4 and copier is not None:
+            from .page_copy import LayerPageCopier
+            self.scatter4 = isinstance(copier, LayerPageCopier)
+        self.scatter4_calls = 0
+        self._scatter4_scratch = {}
         self._pool = None
         self._failure = None
 
@@ -217,8 +225,21 @@ class PageTransfers:
         if to_host and stream is not None and not producer_ready:
             stream.wait_stream(torch.cuda.current_stream(self.caches[0].device))
         with torch.cuda.stream(stream):
-            for page, host in zip(pages, hosts):
-                self._copy_page(page, host, to_host=to_host, stream=stream)
+            if self.scatter4 and not to_host and len(pages) == 4:
+                # Do not alias the ordinary scratch or another submitter.
+                # The next use on this thread/stream follows the scatter.
+                key = threading.get_ident(), stream.cuda_stream
+                if key not in self._scatter4_scratch:
+                    slab = self.caches[0].new_empty((4, *self.shape))
+                    self._scatter4_scratch[key] = slab, slab.unbind()
+                slab, segments = self._scatter4_scratch[key]
+                for segment, host in zip(segments, hosts):
+                    segment.copy_(host, non_blocking=True)
+                self.copier.scatter4(pages, slab)
+                self.scatter4_calls += 1
+            else:
+                for page, host in zip(pages, hosts):
+                    self._copy_page(page, host, to_host=to_host, stream=stream)
             # All gathers, scatters and copies use this one ordered stream.
             return stream.record_event() if stream is not None else Done()
 

@@ -47,6 +47,7 @@ class CacheWorker:
             page_copier=getattr(self, "page_copier", None),
             retain_warm_pages=bool(c.retain_warm_pages),
             history_batch_pages=c.history_batch_pages if self.rank and c.variant != "A" else 1,
+            history_scatter4=bool(self.rank and c.variant != "A" and c.history_scatter4),
             prefill_history_progress=bool(not self.rank and c.variant != "A" and c.prefill_history_progress),
             reuse_evicted_pages=bool(self.rank and c.reuse_evicted_pages and c.variant != "A"),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))

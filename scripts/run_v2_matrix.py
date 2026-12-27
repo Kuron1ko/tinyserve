@@ -73,6 +73,11 @@ def matrix_fused_kernels(config):
         if value and (config.get("attention_backend") == "torch" or
                       any("V1" in s.get("variants", ()) for s in suites)):
             raise ValueError(f"{name} requires a V2 CUDA series")
+    if flags["history_scatter4"]:
+        default = config.get("settings", {}).get("history_batch_pages", 1)
+        if (matrix_history_pages(config) != 4 or matrix_page_copy(config) not in ("triton", "triton_cached")
+                or any(s.get("settings", {}).get("history_batch_pages", default) != 4 for s in suites)):
+            raise ValueError("history_scatter4 requires four-page history batches and Triton page copies")
     if flags["prefill_tiles"] and config.get("attention_backend", "triton") not in ("triton", "triton_split_decode"):
         raise ValueError("prefill_tiles requires Triton paged attention")
     if flags["decode_tiles"] and config.get("attention_backend") != "triton_split_decode":

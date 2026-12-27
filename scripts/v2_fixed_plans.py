@@ -18,10 +18,13 @@ from scripts.run_v2_matrix import jobs, read
 
 IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
 DECODE_SWITCHES = ("decode_tiles", "decode_qkv")
-FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, "reuse_staged_prefix")
+HISTORY_PAGES = "history_batch_pages"
+HISTORY_SCATTER = "history_scatter4"
+FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, "reuse_staged_prefix", HISTORY_PAGES, HISTORY_SCATTER)
 
 
-def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_qkv=False, reuse_staged_prefix=False):
+def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_qkv=False,
+          reuse_staged_prefix=False, history_batch_pages=1, history_scatter4=False):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -45,6 +48,16 @@ def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_
         if settings.get("reuse_staged_prefix", 0) or "reuse_staged_prefix" in suite.get("settings", {}):
             raise ValueError("Start with reuse_staged_prefix disabled and no suite override")
         matrix = dict(matrix, settings=dict(settings, reuse_staged_prefix=1))
+    if type(history_batch_pages) is not int or history_batch_pages not in (1, 4):
+        raise ValueError("Fixed comparisons require history_batch_pages=1 or 4")
+    if history_batch_pages == 4:
+        if HISTORY_PAGES in suite.get("settings", {}):
+            raise ValueError("Set history_batch_pages once outside the suite")
+        matrix = dict(matrix, settings=dict(matrix.get("settings", {}), history_batch_pages=4))
+    if history_scatter4:
+        if history_batch_pages != 4 or matrix.get(HISTORY_SCATTER, 0):
+            raise ValueError("Use --history-batch-pages 4 and a control with history_scatter4 disabled")
+        matrix = dict(matrix, history_scatter4=1)
     source = Path(fixed_arrivals)
     if not source.is_file() or not source.stat().st_size:
         raise ValueError(f"Missing or empty fixed-arrival source: {source}")
@@ -82,12 +95,17 @@ def main(argv=None):
     parser.add_argument("--io-switch", choices=IO_SWITCHES, help="Enable one implementation switch for all rounds")
     parser.add_argument("--decode-tiles", action="store_true", help="Capture page-aligned split Decode on D")
     parser.add_argument("--decode-qkv", action="store_true", help="Pack Qwen2 QKV in 2/4-row D graphs")
+    parser.add_argument("--history-batch-pages", type=int, choices=(1, 4), default=1,
+                        help="Maximum number of D history pages per transfer task")
+    parser.add_argument("--history-scatter4", action="store_true",
+                        help="Use the fused H2D scatter with --history-batch-pages 4")
     parser.add_argument("--reuse-staged-prefix", nargs="?", type=int, choices=(0, 1), const=1, default=0,
                         help="Enable D staged prefix reuse alongside the chosen I/O and kernel settings")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles,
-                    decode_qkv=args.decode_qkv, reuse_staged_prefix=args.reuse_staged_prefix)
+                    decode_qkv=args.decode_qkv, reuse_staged_prefix=args.reuse_staged_prefix,
+                    history_batch_pages=args.history_batch_pages, history_scatter4=args.history_scatter4)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}
     for name, design in designs.items():

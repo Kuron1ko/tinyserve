@@ -14,18 +14,23 @@ def matrix(root, card, plan, enabled, switch="reuse_evicted_pages"):
     config = read(root / "matrix.json")
     if switch == STAGING:
         config["settings"] = {STAGING: enabled, "prefill_history_progress": 1}
-        (root / "matrix.json").write_bytes(encode(config))
     kernels = {}
     if switch == "decode_qkv":
         kernels = dict(attention_backend="triton_split_decode", decode_execution="graph",
                        fused_rope=1, decode_tiles=1, decode_qkv=enabled)
-        config.update(kernels)
-        (root / "matrix.json").write_bytes(encode(config))
+    if switch in ("history_batch_pages", "history_scatter4"):
+        if switch == "history_scatter4" or enabled:
+            config["settings"] = dict(history_batch_pages=4)
+        if switch == "history_scatter4" and enabled:
+            kernels["history_scatter4"] = 1
+    config.update(kernels)
+    (root / "matrix.json").write_bytes(encode(config))
     for i, job in enumerate(jobs(config)):
         folder = location(root, job) / "attempt_001"
         reset = read(folder / "reset.json")
         reset["config"].update(job["reset"], **kernels)
-        reset["config"][switch] = enabled
+        if switch not in ("history_batch_pages", "history_scatter4"):
+            reset["config"][switch] = enabled
         (folder / "reset.json").write_bytes(encode(reset))
         events = list(map(json.loads, (folder / "events.jsonl").read_bytes().splitlines()))
         events[0]["config"] = reset["config"]
@@ -125,6 +130,25 @@ class FixedReuseTests(unittest.TestCase):
     def test_paired_qkv_report(self):
         self.paired_report("decode_qkv")
 
+    def test_history_arms_accept_legacy_missing_defaults(self):
+        for key in ("history_batch_pages", "history_scatter4"):
+            with self.subTest(switch=key):
+                self.paired_report(key)
+
+    def test_history_arms_reject_wrong_batch_size_and_combined_changes(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "run.json").write_bytes(encode(dict(start_unix_ns=1, end_unix_ns=2)))
+            for key, arm, pages, scatter in (
+                    ("history_batch_pages", 0, 4, 0), ("history_batch_pages", 1, 2, 0),
+                    ("history_batch_pages", 1, 4, 1), ("history_batch_pages", 0, True, 0),
+                    ("history_scatter4", 0, 1, 0), ("history_scatter4", 1, 1, 1),
+                    ("history_scatter4", 1, 4, True), ("history_scatter4", 1, 4, 0)):
+                cfg = dict(history_batch_pages=pages, history_scatter4=scatter)
+                (folder / "reset.json").write_bytes(encode(dict(config=cfg)))
+                with self.subTest(key=key, arm=arm, cfg=cfg), self.assertRaisesRegex(ValueError, "history"):
+                    inspect(folder, arm, 0, key)
+
     def paired_report(self, switch):
         with TemporaryDirectory() as temp:
             base = Path(temp)
@@ -167,9 +191,9 @@ class FixedReuseTests(unittest.TestCase):
             metric = report["B"]["metrics"]["ttft_mean_ms"]
             self.assertEqual((metric["paired_pct"], metric["improved"]), (-50, 10))
             folder = root / "fixed06/s0/D/attempt_001"
-            if switch == "decode_qkv":
-                with self.assertRaisesRegex(ValueError, "decode_qkv"):
-                    inspect(folder, 0, 0, "decode_qkv")
+            if switch in ("decode_qkv", "history_batch_pages", "history_scatter4"):
+                with self.assertRaisesRegex(ValueError, switch):
+                    inspect(folder, 0, 0, switch)
                 return
             inspect(folder, 0, 0, "decode_qkv")  # pre-switch archive
             with self.assertRaisesRegex(ValueError, "order"):

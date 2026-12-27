@@ -29,6 +29,24 @@ def _copy_pages(LAYERS, IDS, WIRE, n, page0, page1, INLINE: tl.constexpr,
         tl.store(cache, tl.load(wire, offset < WIDTH, 0), offset < WIDTH)
 
 
+@triton.jit(do_not_specialize=["p0", "p1", "p2", "p3"])
+def _scatter4(LAYERS, SRC, p0, p1, p2, p3, ROWS: tl.constexpr, POOL: tl.constexpr,
+              WIDTH: tl.constexpr, TILE: tl.constexpr):
+    # Each pinned history page is contiguous across layers. Unlike the wire,
+    # the staging buffer is [page, layer, K/V, token, head, dim].
+    row = tl.program_id(1)
+    i = row // ROWS
+    layer_kv = row % ROWS
+    layer = layer_kv // 2
+    kv = layer_kv % 2
+    page = tl.where(i < 2, tl.where(i == 0, p0, p1), tl.where(i == 2, p2, p3))
+    base = tl.load(LAYERS + layer).to(tl.pointer_type(SRC.dtype.element_ty))
+    d = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    src = SRC + row.to(tl.int64) * WIDTH + d
+    dst = base + (kv.to(tl.int64) * POOL + page) * WIDTH + d
+    tl.store(dst, tl.load(src, d < WIDTH, 0), d < WIDTH)
+
+
 class LayerPageCopier:
     """The layer allocations stay alive for the lifetime of the pointer table."""
 
@@ -98,6 +116,23 @@ class LayerPageCopier:
         # n is always 1, and both page arguments use do_not_specialize.
         launch(self.ptrs, self.ptrs, buffer, 1, page, page)
         self.launcher_hits += 1
+
+    def scatter4(self, page_ids, slab):
+        """Scatter four independent history pages from dedicated GPU scratch."""
+        expected = (4, len(self.caches), 2, *self.page_shape)
+        if (slab.shape != expected or not slab.is_contiguous() or
+                slab.device != self.ptrs.device or slab.dtype != self.caches[0].dtype):
+            raise ValueError("Invalid four-page history buffer")
+        if (len(page_ids) != 4 or any(type(p) is not int for p in page_ids)
+                or len(set(page_ids)) != 4):
+            raise ValueError("Expected four distinct integer page IDs")
+        if min(page_ids) <= 0 or max(page_ids) >= self.pool:
+            raise IndexError("History page outside physical pool")
+        rows = len(self.caches) * 2
+        # Pass all IDs inline. Creating a device ID tensor here can stall
+        # the transfer stream until all four preceding H2Ds have finished.
+        _scatter4[(triton.cdiv(self.width, 1024), 4 * rows)](
+            self.ptrs, slab, *page_ids, rows, self.pool, self.width, 1024)
 
     def pack(self, page_ids):
         wire = self.caches[0].new_empty((len(self.caches), 2, len(page_ids), *self.page_shape))

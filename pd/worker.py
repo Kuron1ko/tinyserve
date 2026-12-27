@@ -65,6 +65,10 @@ def make_page_copier(cfg, rank, caches):
             if copier.launcher_hits != 2:
                 raise RuntimeError("triton_cached failed single-page launcher warmup")
             copier.launcher_hits = 0  # Count only actual traffic over the worker lifetime.
+    if rank == 1 and getattr(cfg, "history_scatter4", 0) and copier.pool >= 5:
+        # Compile before warmup, while there are no live KV mappings.
+        slab = caches[0].new_zeros((4, len(caches), 2, *copier.page_shape))
+        copier.scatter4((1, 2, 3, 4), slab)
     torch.cuda.synchronize(caches[0].device)
     return copier
 

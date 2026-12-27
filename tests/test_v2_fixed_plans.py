@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from pd.agentic import digest, encode
 from scripts.run_v2_matrix import client_args, jobs, read
-from scripts.v2_fixed_plans import main, plans
+from scripts.v2_fixed_plans import DECODE_SWITCHES, main, plans
 from scripts.v2_plans import optimization_plans, plans as base_plans
 
 
@@ -45,6 +45,31 @@ class FixedPlansTests(unittest.TestCase):
         active = dict(self.design, settings={"reuse_evicted_pages": 1})
         with self.assertRaisesRegex(ValueError, "control matrix"):
             plans(active, str(self.source), flag)
+
+    @patch("builtins.print")
+    def test_history_group_and_scatter_only_differ_in_launch_flag(self, _):
+        for key in ("history_batch_pages", "history_scatter4"):
+            self.assertNotIn(key, DECODE_SWITCHES)
+        params = dict(io_switch="prefill_history_progress", decode_tiles=True)
+        source = self.source.as_posix()
+        baseline = plans(self.design, source, **params)
+        batched = plans(self.design, source, **params, history_batch_pages=4)
+        main(self.args + ["--io-switch", "prefill_history_progress", "--decode-tiles",
+                          "--history-batch-pages", "4", "--history-scatter4"])
+        for key, original in baseline.items():
+            expected = dict(original, settings=dict(original["settings"], history_batch_pages=4))
+            self.assertEqual(batched[key], expected)
+            scatter = read(self.out / key)
+            self.assertEqual(scatter, dict(expected, history_scatter4=1))
+            self.assertEqual(list(jobs(batched[key])), list(jobs(scatter)))
+            self.assertTrue(all(j["reset"]["history_batch_pages"] == 4 for j in jobs(scatter)))
+            self.assertTrue(all(j["reset"].get("history_batch_pages", 1) == 1 for j in jobs(original)))
+        for invalid in (dict(history_scatter4=True), dict(history_batch_pages=2), dict(history_batch_pages=True)):
+            with self.subTest(change=invalid), self.assertRaisesRegex(ValueError, "history"):
+                plans(self.design, source, **invalid)
+        override = dict(self.design, suites=[dict(self.design["suites"][0], settings=dict(history_batch_pages=1))])
+        with self.assertRaisesRegex(ValueError, "history_batch_pages"):
+            plans(override, source, history_batch_pages=4)
 
     @patch("builtins.print")
     def test_qkv_launch_composes_with_tiles_and_io(self, _):
