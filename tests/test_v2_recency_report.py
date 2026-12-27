@@ -49,7 +49,8 @@ class RecencyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         limited = plans("model", Path("frozen"), "slo")["limited"]
-        self.matrix = optimization_plans({}, limited)["recency01"]
+        self.plans = optimization_plans({}, limited)
+        self.matrix = self.plans["recency01"]
         self.file = self.root / "matrix.json"
         self.file.write_bytes(encode(self.matrix))
         server = self.root / "servers" / "1"
@@ -59,6 +60,58 @@ class RecencyTests(unittest.TestCase):
             write_round(self.root, job)
             if job["suite"] == "recency1on":
                 self.on = job
+
+    def lru_matrix(self):
+        self.matrix = self.plans["lru01"]
+        self.file.write_bytes(encode(self.matrix))
+        for job in jobs(self.matrix):
+            write_round(self.root, job, extra=dict(fused_rope=1))
+            if job["suite"] == "lru1on":
+                self.on = job
+
+    def test_lru_cli_identifies_three_arms_and_keeps_cache_report(self):
+        with self.assertRaisesRegex(ValueError, "triplet"):
+            compare(self.root, l2_lru=True)
+        self.lru_matrix()
+        with self.assertRaisesRegex(ValueError, "triplet"):
+            compare(self.root)
+        output = self.root / "lru.json"
+        with patch("scripts.compare_v2_recency.cache_metrics", return_value={}) as cache, patch("builtins.print"):
+            main([str(self.root), "--l2-lru", "--cache", "--output", str(output)])
+        cache.assert_called_once()
+        data = read(output)
+        self.assertEqual(data["switch"], "l2_lru")
+        self.assertEqual(data["arms"], {"C": dict(variant="C", l2_lru=0),
+                                        "off": dict(variant="D", l2_lru=0),
+                                        "on": dict(variant="D", l2_lru=1)})
+        self.assertEqual(data["settings"]["l2_recency"], 0)
+        self.assertEqual(data["settings"]["fused_rope"], 1)
+        self.assertEqual(set(data["pairs"]), {"C->off", "C->on", "off->on"})
+        self.assertEqual(data["pairs"]["off->on"]["greedy_matches"], 4)
+        self.assertEqual(data["cache"], {})
+
+    def test_lru_rejects_conflicting_policies_wrong_launch_and_bad_trace(self):
+        write_round(self.root, self.on, extra=dict(l2_lru=1))
+        with self.assertRaisesRegex(ValueError, "l2_lru"):
+            compare(self.root)
+        self.lru_matrix()
+        write_round(self.root, self.on, extra=dict(fused_rope=0))
+        with self.assertRaisesRegex(ValueError, "fused_rope"):
+            compare(self.root, l2_lru=True)
+        write_round(self.root, self.on, extra=dict(fused_rope=1), wrong_token=True)
+        with self.assertRaisesRegex(ValueError, "Trace audit"):
+            compare(self.root, l2_lru=True)
+        self.matrix["fused_rope"] = 0
+        self.file.write_bytes(encode(self.matrix))
+        with self.assertRaisesRegex(ValueError, "fused_rope"):
+            compare(self.root, l2_lru=True)
+        self.matrix["fused_rope"] = 1
+        self.on["options"]["settings"]["l2_recency"] = 1
+        self.file.write_bytes(encode(self.matrix))
+        bad = next(j for j in jobs(self.matrix) if j["suite"] == self.on["suite"])
+        write_round(self.root, bad, extra=dict(fused_rope=1))
+        with self.assertRaisesRegex(ValueError, "l2_recency"):
+            compare(self.root, l2_lru=True)
 
     def test_wait_and_transfer_are_separate_in_client_tail(self):
         rows = [dict(request_id=i, client_id=str(i), token_times_s=[i]) for i in (1, 3, 2)]

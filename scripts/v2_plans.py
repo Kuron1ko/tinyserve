@@ -116,12 +116,16 @@ def optimization_plans(expansion, limited):
         ]
         return plan
 
-    def recency(port):
+    def recency(port, *, lru=False):
         plan = staged(port, SEEDS, "C D")
+        name = "lru" if lru else "recency"
+        if lru:
+            plan["fused_rope"] = 1
+            plan["settings"]["l2_recency"] = 0
         labels = {"c": "control", "d": "off", "r": "on"}
         plan["suites"] = [
-            dict(name=f"recency{seed}{labels[t]}", rate=30, seeds=[seed],
-                 variants=["C" if t == "c" else "D"], settings=dict(l2_recency=int(t == "r")))
+            dict(name=f"{name}{seed}{labels[t]}", rate=30, seeds=[seed],
+                 variants=["C" if t == "c" else "D"], settings={"l2_" + name: int(t == "r")})
             for seed, order in enumerate(("cdr", "drc", "rcd", "crd", "dcr")) for t in order
         ]
         return plan
@@ -138,10 +142,21 @@ def optimization_plans(expansion, limited):
         capacity = staged(port + 300, seeds, "A B0" if suffix == "01" else "B0 A")
         capacity["settings"]["gpu_pages_d"] = 128
         rope[f"ropeCapacity{suffix}"] = dict(capacity, fused_rope=1)
+    # Separate diagnostic: one seed per cohort with an independent selector
+    # check. These timings must never be folded into the paired measurements.
+    audit = recency(20701, lru=True)
+    audit["audit_lru_selection"] = True
+    audit["suites"] = [
+        dict(name=name, variants=["D"], rate=30, seeds=[0], roots_file=roots, settings={"l2_lru": 1})
+        for name, roots in (("auditMain", limited.get("roots_file")),
+                            ("auditReturn", "artifacts/plans/revisit_holdout.roots"))]
     return {
+        "lruAudit01": audit,
         **rope,
         "ropeReturn23": dict(staged(20323, SEEDS, "C D"), fused_rope=1,
                              roots_file="artifacts/plans/revisit_holdout.roots"),
+        "lru01": recency(20601, lru=True),
+        "lru23": dict(recency(20623, lru=True), roots_file="artifacts/plans/revisit_holdout.roots"),
         "recency01": recency(20101),
         "recency23": dict(recency(20123), roots_file="artifacts/plans/revisit_holdout.roots"),
         "cap01": capped(19901, [0, 1, 2]),

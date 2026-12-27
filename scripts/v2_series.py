@@ -76,7 +76,8 @@ def server(config, devices, variant, logdir):
         s.bind((url.hostname, url.port))
     logdir.mkdir(parents=True, exist_ok=False)
     trace = logdir / "events.jsonl"
-    cmd = [sys.executable, "-u", "pd_server.py", "--devices", "0,1", "--host", url.hostname, "--port", str(url.port),
+    entry = "scripts/check_v2_lru.py" if config.get("audit_lru_selection") else "pd_server.py"
+    cmd = [sys.executable, "-u", entry, "--devices", "0,1", "--host", url.hostname, "--port", str(url.port),
            "--model", config["model"], "--variant", variant, "--transport", "nccl",
            "--attention-backend", config.get("attention_backend", "triton"),
            "--kv-page-copy", "triton", "--decode-execution", mode,

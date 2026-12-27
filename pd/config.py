@@ -73,6 +73,7 @@ class PDConfig:
 
     l2_recency: int = 0  # V2.3 only, limit L2 eviction scores by leaf recency
     fused_rope: int = 0  # Graph capture-time choice on both workers
+    l2_lru: int = 0  # V2.3 only, retain weighted L1 and use leaf LRU on L2
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -117,6 +118,11 @@ class PDConfig:
         if (type(self.l2_recency) is not int or self.l2_recency not in (0, 1)
                 or (self.variant != "D" and self.l2_recency)):
             raise ValueError("l2_recency must be 0 or 1 and requires V2.3 (variant D) when enabled")
+        if (type(self.l2_lru) is not int or self.l2_lru not in (0, 1)
+                or (self.variant != "D" and self.l2_lru)):
+            raise ValueError("l2_lru must be 0 or 1 and requires V2.3 (variant D) when enabled")
+        if self.l2_lru and self.l2_recency:
+            raise ValueError("l2_lru and l2_recency are mutually exclusive")
         if (type(self.cap_headroom) is not int or self.cap_headroom not in (0, 1)
                 or (self.variant == "V1" and self.cap_headroom)):
             raise ValueError("cap_headroom must be 0 or 1 and requires V2 when enabled")

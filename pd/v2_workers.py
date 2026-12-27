@@ -40,7 +40,7 @@ class CacheWorker:
             cpu_pages=c.cpu_pages, gpu_low=c.gpu_low, gpu_high=c.gpu_high,
             cpu_low=c.cpu_low, cpu_high=c.cpu_high, history=c.variant != "A",
             weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
-            l2_recency=bool(c.l2_recency),
+            l2_recency=bool(c.l2_recency), l2_lru=bool(c.l2_lru),
             page_copier=getattr(self, "page_copier", None),
             retain_warm_pages=bool(c.retain_warm_pages),
             history_batch_pages=c.history_batch_pages if self.rank and c.variant != "A" else 1,

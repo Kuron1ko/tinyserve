@@ -199,10 +199,12 @@ def build_parser(description=__doc__):
                         default=defaults.input_staging, help="V2 packed prefill / persistent graph inputs")
     parser.add_argument("--l2-recency", type=int, choices=(0, 1), default=defaults.l2_recency,
                         help="V2.3 only: limit reused L2 eviction scores by leaf age (default: 0)")
+    parser.add_argument("--l2-lru", type=int, choices=(0, 1), default=defaults.l2_lru,
+                        help="Keep V2.3 scoring on GPU and use leaf LRU in host memory (default: 0)")
     parser.add_argument("--cap-headroom", type=int, choices=(0, 1), default=defaults.cap_headroom,
                         help="Limit V2 decode headroom to max_tokens minus one (default: 0)")
     excluded = {"model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
-                "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom", "l2_recency"}
+                "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom", "l2_recency", "l2_lru"}
     for field in fields(PDConfig):
         if field.name not in excluded:
             value = getattr(defaults, field.name)

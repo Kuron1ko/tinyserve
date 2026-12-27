@@ -106,7 +106,7 @@ class RadixKV:
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
                  reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False,
-                 history_batch_pages=1, l2_recency=False):
+                 history_batch_pages=1, l2_recency=False, l2_lru=False):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -120,6 +120,11 @@ class RadixKV:
             raise ValueError("history_batch_pages must be a positive integer")
         self.history_batch_pages = history_batch_pages if role == "D" else 1
         self.role, self.history, self.weighted = role, history, weighted
+        if type(l2_lru) is not bool:
+            raise ValueError("l2_lru must be a boolean")
+        if l2_lru and l2_recency:
+            raise ValueError("l2_lru and l2_recency are mutually exclusive")
+        self.l2_lru = l2_lru
         self.l2_recency = l2_recency
         self.reuse_lookup_keys = reuse_lookup_keys
         self.reuse_evicted_pages = reuse_evicted_pages
@@ -348,7 +353,7 @@ class RadixKV:
 
     def _score(self, node, now, level=1):
         fallback = self.epsilon + max(0., now - node.used)
-        if not self.weighted or not node.sessions:
+        if not self.weighted or (level == 2 and self.l2_lru) or not node.sessions:
             return fallback
         if len(node.sessions) == 1:
             history = self._sessions.get(next(iter(node.sessions)))
@@ -364,7 +369,7 @@ class RadixKV:
 
     def _victim(self, candidates, level=1):
         now = self._clock()
-        if self.weighted:
+        if self.weighted and not (level == 2 and self.l2_lru):
             if isinstance(candidates, (set, list)) and len(candidates) == 1:
                 return next(iter(candidates))
             return min(candidates, key=lambda n: (-self._score(n, now, level), n.used, n.key))

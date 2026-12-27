@@ -1,7 +1,8 @@
-"""Compare C, D without L2 recency and D with L2 recency in one matrix.
+"""Compare C, D and D with a single L2 eviction change in one matrix.
 
 python scripts/compare_v2_recency.py artifacts/opt/out/recency01 --output main.json
 python scripts/compare_v2_recency.py artifacts/opt/out/recency23 --output revisit.json
+python scripts/compare_v2_recency.py artifacts/opt/out/lru01 --l2-lru --cache --output lru.json
 
 Each seed is one matched observation. The signed percentage is the median
 of the per-seed changes, so it need not equal the change between medians.
@@ -45,23 +46,31 @@ def _pair(seeds, outputs, before, after):
                 greedy_matches=total - sum(map(len, mismatches.values())))
 
 
-def compare(root):
+def compare(root, *, l2_lru=False):
+    prefix, switch = ("lru", "l2_lru") if l2_lru else ("recency", "l2_recency")
     devices = {read(p)["devices"] for p in (root / "servers").glob("*/command.json")}
     if len(devices) != 1 or not all(devices):
         raise ValueError("Expected one physical GPU pair")
-    expected = {f"recency{s}{label}": (s, arm, version, flag)
+    expected = {f"{prefix}{s}{label}": (s, arm, version, flag)
                 for s in SEEDS for arm, (label, version, flag) in ARMS.items()}
     suites = build([root])
     if suites.keys() != expected.keys():
-        raise ValueError("Expected exactly one control/off/on triplet per recency seed")
+        raise ValueError(f"Expected exactly one control/off/on triplet per {prefix} seed")
+    if l2_lru and read(root / "matrix.json").get("fused_rope") != 1:
+        raise ValueError("Expected fused_rope=1 for the L2 LRU matrix")
     seeds, outputs, common = {}, {}, {}
     for name, (seed, arm, version, flag) in expected.items():
         runs = suites[name]["runs"]
         if runs.keys() != {seed} or runs[seed].keys() != {version}:
             raise ValueError(f"Unexpected seed or variant in {name}")
         data, tokens, cfg, replay = _inspect(root, runs[seed][version])
-        if cfg.pop("variant") != version or cfg.pop("l2_recency", None) != flag:
-            raise ValueError(f"Unexpected variant or l2_recency in {name}")
+        if cfg.pop("variant") != version or cfg.pop(switch, None) != flag:
+            raise ValueError(f"Unexpected variant or {switch} in {name}")
+        if l2_lru:
+            if cfg.get("l2_recency") != 0 or cfg.get("fused_rope") != 1:
+                raise ValueError(f"Expected l2_recency=0 and fused_rope=1 in {name}")
+        elif cfg.get("l2_lru", 0) != 0:  # Earlier recency logs predate this flag.
+            raise ValueError(f"Unexpected l2_lru in {name}")
         if common.setdefault("settings", cfg) != cfg:
             raise ValueError(f"Unexpected service settings in {name}")
         if common.setdefault("replay", replay) != replay:
@@ -78,7 +87,8 @@ def compare(root):
 
     pairs = {f"{a}->{b}": _pair(seeds, outputs, a, b)
              for a, b in (("C", "off"), ("C", "on"), ("off", "on"))}
-    return dict(root=str(root), devices=devices.pop(), settings=common["settings"],
+    return dict(root=str(root), devices=devices.pop(), settings=common["settings"], switch=switch,
+                arms={arm: {"variant": v, switch: flag} for arm, (_, v, flag) in ARMS.items()},
                 requests_per_arm=pairs["C->off"]["greedy_total"], seeds=seeds, pairs=pairs)
 
 
@@ -143,9 +153,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--l2-lru", action="store_true", help="Use lru suites with L1 scoring and pure L2 leaf LRU")
     parser.add_argument("--cache", action="store_true", help="Also audit prefix reuse and 5s eviction windows")
     args = parser.parse_args(argv)
-    report = compare(args.root)
+    report = compare(args.root, l2_lru=args.l2_lru)
+    if args.l2_lru:
+        print("on = D with L1 scoring and pure L2 leaf LRU, l2_recency=0, fused_rope=1")
     if args.cache:
         report["cache"] = cache_metrics(report)
         for arm, item in report["cache"].items():
