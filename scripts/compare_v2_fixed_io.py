@@ -5,9 +5,13 @@ python scripts/compare_v2_fixed_io.py --switch reuse_evicted_pages --off old01 o
 
 History totals count D L2->L1 completions by initiating reason. Unconfirmed
 evictions concern prefetch only. Resident unresolved pages are right-censored.
+For reuse_staged_prefix, wire_bytes sums all P transfers including direct
+GPU grants, page padding and separately listed rebuilds. wire_valid_bytes
+counts just the uncached prompt tokens. d2h_bytes and h2d_bytes are staging
+copies, excluding history traffic. cpu_pages counts newly reserved host pages.
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import sys
@@ -23,7 +27,72 @@ from scripts.run_v2_matrix import next_attempt, read
 from scripts.v2_fixed_plans import FIXED_SWITCHES
 
 
-def history(events, allow_elision):
+STAGING = "reuse_staged_prefix"
+STAGE_EVENTS = {("global", "request"), ("P", "transfer"), ("D", "reserve_decision"),
+                ("D", "stage_copy"), ("D", "cache_lookup")}
+
+
+def staging(events, variant, enabled, requests):
+    """Cross-check grants, logical hits, physical wire payloads and both host directions."""
+    prompts, grants, lookups, chunks = {}, {}, {}, defaultdict(dict)
+    copies = Counter()
+    counts = Counter()
+    for e in events:
+        kind, rid = e["kind"], e["rid"]
+        if kind == "transfer":
+            seq = e["chunk_seq"]
+            if seq in chunks[rid] or e["bytes"] <= 0:
+                raise ValueError("Invalid or duplicate P transfer")
+            chunks[rid][seq] = e["bytes"]
+        elif kind == "stage_copy":
+            if e["direction"] not in ("L1->L2", "L2->L1") or e["bytes"] <= 0:
+                raise ValueError("Invalid staging copy")
+            copies[rid, e["direction"]] += e["bytes"]
+        else:
+            target = {"request": prompts, "reserve_decision": grants, "cache_lookup": lookups}[kind]
+            if rid in target:
+                raise ValueError(f"Duplicate {kind}")
+            target[rid] = e
+    if (len(prompts) != requests or grants.keys() != prompts.keys() or lookups.keys() != prompts.keys()
+            or any(rid not in grants for rid, _ in copies)
+            or any(not rid.startswith("rebuild:") for rid in chunks.keys() - grants.keys())):
+        raise ValueError("Incomplete staging trace")
+    for rid, grant in grants.items():
+        hit = lookups[rid]
+        block, prompt = prompts[rid]["block_size"], prompts[rid]["prompt_tokens"]
+        layer, size, new = grant["layer"], grant["page_bytes"], grant["cpu_pages"]
+        reused = grant.get("staged_l2_pages", 0)
+        if (layer not in ("gpu", "cpu") or block <= 0 or size <= 0 or size % block
+                or type(reused) is not int or reused < 0 or new < 0
+                or (reused and (not enabled or variant not in ("B", "C", "D") or layer != "cpu"))):
+            raise ValueError("Invalid staged prefix grant")
+        matched = grant["matched"]
+        if (hit.get("staged_l2_pages", 0) != reused or hit["matched_tokens"] != matched
+                or hit["l1_pages"] != grant["locked_pages"]
+                or hit["l2_pages"] != grant["restored_pages"] + reused
+                or (hit["l1_pages"] + hit["l2_pages"]) * block != matched or matched > prompt
+                or (reused and hit["levels"][-reused:] != [2] * reused)):
+            raise ValueError("Grant disagrees with confirmed D lookup")
+        missing = (prompt - matched + block - 1) // block
+        if (new != (missing if layer == "cpu" else 0)
+                or copies[rid, "L1->L2"] != new * size or copies[rid, "L2->L1"] != (new + reused) * size):
+            raise ValueError("Staging copy bytes differ from the new and reused pages")
+        wire = chunks.get(rid, {})
+        if (set(wire) != set(range(len(wire))) or any(n % size for n in wire.values())
+                or sum(wire.values()) != missing * size):
+            raise ValueError("P transfer differs from the unmatched prompt suffix")
+        counts.update(requests=1, cpu_grants=int(layer == "cpu"), reused_requests=int(reused > 0),
+                      staged_l2_pages=reused, staged_l2_bytes=reused * size, cpu_pages=new,
+                      d_l1_pages=hit["l1_pages"], d_l2_pages=hit["l2_pages"], matched_tokens=matched,
+                      d2h_bytes=copies[rid, "L1->L2"], h2d_bytes=copies[rid, "L2->L1"],
+                      prompt_tokens=prompt, wire_tokens=prompt-matched, wire_valid_bytes=(prompt-matched)*(size//block),
+                      gpu_wire_bytes=missing*size if layer == "gpu" else 0)
+    counts["rebuild_wire_bytes"] = sum(sum(chunks[r].values()) for r in chunks.keys() - grants.keys())
+    counts["wire_bytes"] = sum(sum(x.values()) for x in chunks.values())
+    return counts
+
+
+def history(events, allow_elision, *, staged=None):
     """Separate recovery from actual demand, even if there were no preemptions."""
     tracker, counts = Prefetch(), Counter()
     # P completion events between model entry and the first per-row step
@@ -31,6 +100,9 @@ def history(events, allow_elision):
     writes = []
     for e in events:
         tracker.observe(e)
+        if (staged is not None and (e.get("role"), e["kind"]) in STAGE_EVENTS
+                and (e["kind"] != "cache_lookup" or e.get("reason", "demand") == "demand")):
+            staged.append(e)
         if e.get("role") == "P":
             if e["kind"] == "cache_move" and e["direction"] == "L1->L2":
                 writes.append(e["time"])
@@ -72,9 +144,13 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     cfg = read(folder / "reset.json")["config"]
     if switch not in FIXED_SWITCHES:
         raise ValueError("Unexpected implementation switch")
-    # Pre-progress archives have no such field and always ran the outer poll.
-    cfg.setdefault("prefill_history_progress", 0)
-    cfg.setdefault("decode_tiles", 0)
+    # Controls recorded before these options existed used their disabled paths.
+    for name in ("prefill_history_progress", "decode_tiles", "reuse_staged_prefix"):
+        cfg.setdefault(name, 0)
+    for name in FIXED_SWITCHES:
+        flag = cfg.get(name, 0)
+        if type(flag) is not int or flag not in (0, 1):
+            raise ValueError(f"Invalid {name} in reset configuration")
     elision = cfg.get("reuse_evicted_pages", 0)
     flag = cfg.pop(switch, None)
     if type(flag) is not int or flag != enabled:
@@ -83,7 +159,11 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     client = {k: v for k, v in summary["config"].items() if k not in ("url", "output", "fixed_arrivals")}
     signature = (cfg, client, summary["workload"], summary["slo"])
     outputs = {r["client_id"]: r["output_sha256"] for r in read_rows(folder / "results.jsonl")}
-    moves = history(read_rows(folder / "events.jsonl"), elision and cfg["variant"] != "A")
+    staged = [] if switch == STAGING else None
+    moves = history(read_rows(folder / "events.jsonl"), elision and cfg["variant"] != "A", staged=staged)
+    if staged is not None:
+        counts = staging(staged, cfg["variant"], enabled, run["requests"])
+        moves.update({("staging", k): n for k, n in counts.items()})
     return run["end_unix_ns"], signature, outputs, moves
 
 
@@ -94,6 +174,7 @@ def build(off, on, source, switch="reuse_evicted_pages"):
     if left["plan_sha256"] != right["plan_sha256"] or left["rounds"].keys() != right["rounds"].keys():
         raise ValueError("Different fixed plans")
     counts = {v: [Counter(), Counter()] for v in DEFAULT}
+    stages = {v: {} for v in DEFAULT}
     greedy = {v: Counter(compared=0, mismatches=0) for v in DEFAULT}
     last_end = Counter()
     for name in sorted(left["rounds"]):
@@ -110,6 +191,9 @@ def build(off, on, source, switch="reuse_evicted_pages"):
                 last_end[key], signature, outputs, moves = inspect(folder, enabled, last_end[key], switch)
                 sides.append((signature, outputs))
                 counts[v][enabled].update(moves)
+                if switch == STAGING:
+                    stages[v].setdefault(name, []).append({k: n for (kind, k), n in moves.items()
+                                                           if kind == "staging"})
             (sig0, a), (sig1, b) = sides
             if sig0 != sig1 or a.keys() != b.keys():
                 raise ValueError("Changed settings, workload, SLO or request set")
@@ -123,6 +207,16 @@ def build(off, on, source, switch="reuse_evicted_pages"):
             metrics[k] = stat
         versions[v] = dict(metrics=metrics, greedy=dict(greedy[v]),
                            history=dict(off=totals(counts[v][0]), on=totals(counts[v][1])))
+        if switch == STAGING:
+            staged = {side: {k: n for (kind, k), n in subtotal.items() if kind == "staging"}
+                      for side, subtotal in zip(("off", "on"), counts[v])}
+            staged["rounds"] = {name: dict(off=a, on=b) for name, (a, b) in stages[v].items()}
+            staged["metrics"] = {}
+            for k in ("wire_bytes", "wire_valid_bytes", "cpu_pages", "d2h_bytes", "h2d_bytes"):
+                stat = aggregate(k, {n: (a[k], b[k]) for n, (a, b) in stages[v].items()})
+                stat["round_pct"] = stat.pop("seed_pct")
+                staged["metrics"][k] = stat
+            versions[v]["staging"] = staged
     return dict(switch=switch, plan_sha256=left["plan_sha256"], source_plan_sha256=left["source_plan_sha256"],
                 versions=versions)
 

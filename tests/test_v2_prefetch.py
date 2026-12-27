@@ -38,6 +38,16 @@ def count(*events):
 
 
 class PrefetchTests(unittest.TestCase):
+    def test_staged_suffix_is_a_logical_hit_without_gpu_pins(self):
+        hit = dict(lookup(keys=["k", "cpu"], levels=[2, 2]), staged_l2_pages=1)
+        c = count(move(), move("cpu", 2), ref("hit"), hit, ref("release"))
+        self.assertEqual((c["hit_pins"], c["lookup_pages"], c["staged_l2_pages"]), (1, 2, 1))
+        self.assertEqual((c["confirmed_lookup"], c["unresolved"]), (1, 1))
+        for invalid in (dict(hit, staged_l2_pages=-1), dict(hit, staged_l2_pages=True),
+                        dict(hit, staged_l2_pages=2), dict(hit, levels=[2, 1], l1_pages=1, l2_pages=1)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                count(ref("hit"), invalid)
+
     def test_cancel_retry_unmatched_suffix_and_censoring(self):
         c = count(move(), ref("hit"), ref("release"), evict(), move(), move("other", 2),
                   ref("hit"), lookup(keys=["k", "other"]), ref("release"),
@@ -105,6 +115,19 @@ def client(rid):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_fully_reused_cpu_prefix_still_has_a_promotion_wait(self):
+        rows = flow()
+        rows[2].update(levels=[2], l2_pages=1, staged_l2_pages=1)
+        rows[3].update(cpu_pages=0, staged_l2_pages=1)
+        report = analyze(rows, {"a": client("a")})
+        self.assertEqual(report["counts"]["staged_pages"], 1)
+        self.assertEqual(report["counts"]["staged_requests"], 1)
+        self.assertEqual(report["requests"][0]["cpu_pages"], 0)
+        self.assertEqual(report["phases_ms"]["promotion_wait"]["mean"], 2000)
+        rows[3]["staged_l2_pages"] = 0
+        with self.assertRaisesRegex(ValueError, "lookup"):
+            analyze(rows, {"a": client("a")})
+
     def test_ttft_tail_interpolates_the_client_endpoints_not_the_phase_quantiles(self):
         ids = [str(i) for i in range(57)]
         clients = {rid: dict(client(rid), token_times_s=[10 + i]) for i, rid in enumerate(ids)}

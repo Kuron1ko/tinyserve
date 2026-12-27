@@ -158,7 +158,7 @@ def main(argv=None):
                 folder, done = next_attempt(location(args.root, job), True)
                 if not done:
                     break
-                check_launch_settings(config, read(folder / "reset.json")["config"])
+                check_launch_settings(config, read(folder / "reset.json")["config"], job["reset"])
             else:
                 return
         directory = args.root / "servers" / str(time.time_ns())

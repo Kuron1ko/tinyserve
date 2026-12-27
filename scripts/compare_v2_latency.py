@@ -52,7 +52,7 @@ def load(root, job, align):
     state = read(folder / "run.json")
     reset = read(folder / "reset.json")
     cfg = reset["config"]
-    check_launch_settings(read(root / "matrix.json"), cfg)
+    check_launch_settings(read(root / "matrix.json"), cfg, job["reset"])
     settings = {k: v for k, v in cfg.items() if k != "variant"}
     if (any(state[k] != v for k, v in job.items()) or reset["status"] != "ok"
             or any(cfg[k] != v for k, v in job["reset"].items())

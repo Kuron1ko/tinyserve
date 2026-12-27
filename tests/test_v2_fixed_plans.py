@@ -59,6 +59,21 @@ class FixedPlansTests(unittest.TestCase):
             plans(dict(self.design, decode_tiles=1), str(self.source), decode_tiles=True)
 
     @patch("builtins.print")
+    def test_staged_prefix_can_combine_with_progress_and_decode_tiles(self, _):
+        original = plans(self.design, self.source.as_posix(), "prefill_history_progress", decode_tiles=True)
+        main(self.args + ["--io-switch", "prefill_history_progress", "--reuse-staged-prefix", "--decode-tiles"])
+        main(self.args + ["--io-switch", "prefill_history_progress", "--reuse-staged-prefix", "1", "--decode-tiles"])
+        for key, control in original.items():
+            changed = read(self.out / key)
+            self.assertTrue(all(j["reset"]["reuse_staged_prefix"] == 1 for j in jobs(changed)))
+            self.assertEqual(changed["settings"].pop("reuse_staged_prefix"), 1)
+            self.assertEqual(changed, control)
+        for matrix in (dict(self.design, settings={"reuse_staged_prefix": 1}),
+                       dict(self.design, suites=[dict(self.design["suites"][0], settings={"reuse_staged_prefix": 0})])):
+            with self.assertRaisesRegex(ValueError, "reuse_staged_prefix"):
+                plans(matrix, self.source.as_posix(), reuse_staged_prefix=True)
+
+    @patch("builtins.print")
     def test_rounds_rotate_reverse_and_pass_identical_due_time_source(self, _):
         main(self.args)
         self.assertEqual({p.name for p in self.out.iterdir()}, {"fixedAll01.json", "fixedAll23.json"})

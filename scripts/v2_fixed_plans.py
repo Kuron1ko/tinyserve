@@ -17,10 +17,10 @@ from pd.agentic import encode
 from scripts.run_v2_matrix import jobs, read
 
 IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
-FIXED_SWITCHES = (*IO_SWITCHES, "decode_tiles")
+FIXED_SWITCHES = (*IO_SWITCHES, "decode_tiles", "reuse_staged_prefix")
 
 
-def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False):
+def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, reuse_staged_prefix=False):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -38,6 +38,11 @@ def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False):
                 or any(k in suite.get("settings", {}) for k in IO_SWITCHES)):
             raise ValueError("Start from a control matrix with both I/O switches disabled")
         matrix = dict(matrix, settings={**settings, io_switch: 1})
+    if reuse_staged_prefix:
+        settings = matrix.get("settings", {})
+        if settings.get("reuse_staged_prefix", 0) or "reuse_staged_prefix" in suite.get("settings", {}):
+            raise ValueError("Start with reuse_staged_prefix disabled and no suite override")
+        matrix = dict(matrix, settings=dict(settings, reuse_staged_prefix=1))
     source = Path(fixed_arrivals)
     if not source.is_file() or not source.stat().st_size:
         raise ValueError(f"Missing or empty fixed-arrival source: {source}")
@@ -74,9 +79,12 @@ def main(argv=None):
     parser.add_argument("--fixed-arrivals", required=True, help="Closed-loop results.jsonl with its summary")
     parser.add_argument("--io-switch", choices=IO_SWITCHES, help="Enable one implementation switch for all rounds")
     parser.add_argument("--decode-tiles", action="store_true", help="Capture page-aligned split Decode on D")
+    parser.add_argument("--reuse-staged-prefix", nargs="?", type=int, choices=(0, 1), const=1, default=0,
+                        help="Enable D staged prefix reuse alongside the chosen I/O and kernel settings")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles)
+    designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles,
+                    reuse_staged_prefix=args.reuse_staged_prefix)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}
     for name, design in designs.items():

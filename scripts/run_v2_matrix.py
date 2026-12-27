@@ -117,8 +117,15 @@ def matrix_page_copy(config):
     return mode
 
 
-def check_launch_settings(config, effective):
+def check_launch_settings(config, effective, reset=None):
     check_fused_kernels(config, effective)
+    # Staged-prefix reuse is resettable. Older servers and matrices omit
+    # this field entirely. An unrequested enabled state invalidates a control.
+    if reset is not None:
+        key = "reuse_staged_prefix"
+        actual = effective.get(key, 0)
+        if type(actual) is not int or actual != reset.get(key, 0):
+            raise ValueError(f"Server {key} differs from the requested reset")
     if "kv_page_copy" in config and matrix_page_copy(config) != effective.get("kv_page_copy"):
         raise ValueError("Server kv_page_copy differs from matrix. Restart with the selected mode.")
     # Earlier matrices may target an independently launched service.
@@ -147,6 +154,13 @@ def jobs(config):
     seen = set()
     overlap = matrix_overlap(config)
     history_pages = matrix_history_pages(config)
+    key = "reuse_staged_prefix"
+    if key in config or any(key in s for s in config["suites"]):
+        raise ValueError(f"Put {key} under settings or suite.settings")
+    for options in (config, *config["suites"]):
+        flag = options.get("settings", {}).get(key, 0)
+        if type(flag) is not int or flag not in (0, 1):
+            raise ValueError(f"{key} must be 0 or 1")
     for suite in config["suites"]:
         name = suite["name"]
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) or name in seen:
@@ -326,7 +340,7 @@ def run_one(client, config, job, folder, tokenizer, trace, align):
         if (reset.get("status") != "ok"
                 or any(reset["config"].get(k) != v for k, v in job["reset"].items())):
             raise RuntimeError(f"Unexpected reset response: {reset}")
-        check_launch_settings(config, reset["config"])
+        check_launch_settings(config, reset["config"], job["reset"])
         when = time.monotonic()
         start = trace.stat()
         record["trace_start"] = start.st_size
@@ -393,7 +407,7 @@ def run(config, root, trace=None, dry_run=False, resume=False):
             folder, done = next_attempt(location(root, job), resume)
             print(f"[{n}/{len(schedule)}] {'verified' if done else 'running'} {folder}", flush=True)
             if done:
-                check_launch_settings(config, read(folder / "reset.json")["config"])
+                check_launch_settings(config, read(folder / "reset.json")["config"], job["reset"])
                 check_run(folder, job, alignment)
                 continue
             row = run_one(client, config, job, folder, tokenizer, trace, alignment)

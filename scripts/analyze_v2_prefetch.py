@@ -9,6 +9,8 @@ one confirmation at most per episode, including recovery relocks. Unresolved
 resident pages are right-censored. No estimate here measures DMA busy time.
 Copy-elided promotions start the same logical lifecycle but add no physical
 traffic to prefetch_bytes. Their page sizes contribute to prefetch_saved_bytes.
+Staged L2 hits count in lookup_pages. They have no GPU hit pins and cannot
+confirm a prefetch. A CPU landing promotes both borrowed and newly staged pages.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ class Prefetch:
         self.starts = []
         self.counts = Counter(prefetched=0, confirmed_lookup=0, confirmed_recovery=0,
                               evicted_unconfirmed=0, unresolved=0, hit_pins=0,
-                              lookup_pages=0, prefetch_bytes=0, prefetch_elided_pages=0,
+                              lookup_pages=0, staged_l2_pages=0, prefetch_bytes=0, prefetch_elided_pages=0,
                               prefetch_saved_bytes=0, evicted_capacity_unconfirmed=0,
                               promotion_pages=0, promotion_elided_pages=0,
                               promotion_bytes=0, promotion_saved_bytes=0)
@@ -107,13 +109,17 @@ class Prefetch:
                     self.confirm(page, "confirmed_recovery")
                 return
             n = e["l1_pages"] + e["l2_pages"]
-            if (len(hits) != n or len(e["keys"]) < n or len(e["levels"]) != n
+            staged = e.get("staged_l2_pages", 0)
+            if (type(staged) is not int or not 0 <= staged <= e["l2_pages"]
+                    or len(hits) != n - staged or len(e["keys"]) < n or len(e["levels"]) != n
+                    or any(x != 2 for x in e["levels"][n-staged:])
                     or any(e["levels"].count(i) != e[f"l{i}_pages"] for i in (1, 2))):
                 raise ValueError(f"Confirmed prefix disagrees with lease for {rid}")
             self.counts["lookup_pages"] += n
+            self.counts["staged_l2_pages"] += staged
             # keys also contains the unmatched suffix. A level-2 hit can
             # have joined an already running speculative copy.
-            for key, page in zip(e["keys"][:n], hits):
+            for key, page in zip(e["keys"][:n-staged], hits):
                 if self.pages.get(key) != page and (key in self.pages or page in self.live):
                     raise ValueError(f"Wrong physical prefix for {rid}")
                 self.confirm(page, "confirmed_lookup")
@@ -191,10 +197,12 @@ def analyze(events, clients):
                 times[e["state"]] = t
             elif kind == "reserve_decision":
                 times["cpu_pages"] = e["cpu_pages"]
+                times["staged_l2_pages"] = e.get("staged_l2_pages", 0)
             elif kind == "cache_lookup":
                 if "lookup" in times:
                     raise ValueError(f"Repeated grant lookup for {rid}")
                 times["lookup"] = t
+                times["lookup_staged"] = e.get("staged_l2_pages", 0)
             elif kind == "occupancy" and e["reason"] == "promotion":
                 times["promoting"] = t
             elif kind == "token":
@@ -212,7 +220,9 @@ def analyze(events, clients):
             raise ValueError(f"Incomplete trace for {rid}")
         ready = max(t["reserved"], t["prefill"])
         stage, promoting = t.get("wait_promote", t["commit"]), t.get("promoting", t["commit"])
-        staged = t["cpu_pages"] > 0
+        if t["staged_l2_pages"] != t["lookup_staged"]:
+            raise ValueError(f"Staged L2 grants disagree with lookup for {rid}")
+        staged = t["cpu_pages"] + t["staged_l2_pages"] > 0
         if any((k in t) != staged for k in ("wait_promote", "promoting")):
             raise ValueError(f"Inconsistent CPU landing for {rid}")
         if staged:
@@ -225,15 +235,15 @@ def analyze(events, clients):
         if min(phases.values()) < 0:
             raise ValueError(f"Out-of-order request stages for {rid}")
         gaps = intervals_ms(r)
-        rows.append(dict(client_id=r["client_id"], cpu_pages=t["cpu_pages"],
+        rows.append(dict(client_id=r["client_id"], cpu_pages=t["cpu_pages"], staged_l2_pages=t["staged_l2_pages"],
                          ttft_ms=r["token_times_s"][0]*1000, tpot_ms=fmean(gaps) if gaps else None,
                          max_gap_ms=max(gaps, default=None), phases_ms=phases))
     counts = tracker.finish(waits)
     counts.update(requests=len(rows), staged_requests=len(waits),
-                  staged_pages=sum(r["cpu_pages"] for r in rows))
+                  staged_pages=sum(r["cpu_pages"] + r["staged_l2_pages"] for r in rows))
     # Promotion statistics are conditional on staging. Do not inject zeros
     # from the direct path into the queueing or copy distributions.
-    phases = {k: describe(r["phases_ms"][k] for r in rows if r["cpu_pages"] or
+    phases = {k: describe(r["phases_ms"][k] for r in rows if r["cpu_pages"] or r["staged_l2_pages"] or
                           k not in ("promotion_wait", "promotion_to_commit")) for k in PHASES}
     return dict(counts=dict(counts), phases_ms=phases, requests=rows, ttft_tail=ttft_tail(rows))
 
