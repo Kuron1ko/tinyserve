@@ -4,16 +4,19 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
-def _copy_pages(LAYERS, IDS, WIRE, n, POOL: tl.constexpr, WIDTH: tl.constexpr,
-                GATHER: tl.constexpr, TILE: tl.constexpr):
+@triton.jit(do_not_specialize=["page0", "page1"])
+def _copy_pages(LAYERS, IDS, WIRE, n, page0, page1, INLINE: tl.constexpr,
+                POOL: tl.constexpr, WIDTH: tl.constexpr, GATHER: tl.constexpr, TILE: tl.constexpr):
     # Wire layout is [layer, K/V, page in message, elements in page].
     row = tl.program_id(1)
     i = row % n
     layer_kv = row // n
     layer = layer_kv // 2
     kv = layer_kv % 2
-    physical = tl.load(IDS + i)
+    if INLINE:
+        physical = tl.where(i == 0, page0, page1)
+    else:
+        physical = tl.load(IDS + i)
     base = tl.load(LAYERS + layer).to(tl.pointer_type(WIRE.dtype.element_ty))
     offset = tl.program_id(0) * TILE + tl.arange(0, TILE)
     wire = WIRE + row.to(tl.int64) * WIDTH + offset
@@ -48,9 +51,21 @@ class LayerPageCopier:
             raise IndexError("KV page outside physical pool")
         if not gather and len(set(page_ids)) != n:
             raise ValueError("Duplicate destination KV page")
-        ids = torch.tensor(page_ids, device=self.ptrs.device, dtype=torch.int32)
+        # History moves one page at a time, and a 512-token chunk uses two.
+        # A blocking host-to-device IDs tensor here would drain the copy stream.
+        inline = n <= 2
+        ids = self.ptrs if inline else torch.tensor(page_ids, device=self.ptrs.device, dtype=torch.int32)
         grid = (triton.cdiv(self.width, 1024), len(self.caches) * 2 * n)
-        _copy_pages[grid](self.ptrs, ids, wire, n, self.pool, self.width, gather, 1024)
+        _copy_pages[grid](self.ptrs, ids, wire, n, page_ids[0], page_ids[-1], inline,
+                          self.pool, self.width, gather, 1024)
+
+    def copy_page(self, page, buffer, *, gather):
+        """Single page in [layer, K/V, tokens, heads, dim] transfer layout."""
+        if (buffer.shape != (len(self.caches), 2, *self.page_shape) or
+                not buffer.is_contiguous() or buffer.device != self.ptrs.device or
+                buffer.dtype != self.caches[0].dtype):
+            raise ValueError("Invalid single-page buffer")
+        self._copy((page,), buffer, gather)
 
     def pack(self, page_ids):
         wire = self.caches[0].new_empty((len(self.caches), 2, len(page_ids), *self.page_shape))

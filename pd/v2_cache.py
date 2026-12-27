@@ -93,8 +93,8 @@ class RadixKV:
     def __init__(self, caches, *, role, namespace, cpu_pages=0, gpu_pages=None,
                  gpu_high=.95, gpu_low=.8, cpu_high=.95, cpu_low=.8,
                  weighted=False, epsilon=1., emit=None, history=True,
-                 ssd_high=.95, ssd_low=.8, clock=time.monotonic):
-        self.transfers = PageTransfers(caches)
+                 ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None):
+        self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
         self.block_size = first.shape[2]
@@ -121,6 +121,7 @@ class RadixKV:
         self._idle = {1: set(), 2: set()}
         self._sessions = {}
         self._epoch = 0
+        self._lease_epoch = 0
         self._jobs = []
         self._outgoing = set()
         self._drain = {1: False, 2: False}
@@ -134,6 +135,15 @@ class RadixKV:
     @property
     def available(self):
         return self.num_free + len(self._idle[1])
+
+    @property
+    def admission_epoch(self):
+        """Invalidate a refused L1 lookup on residency, pins, DMA or drain changes.
+
+        Equal free counts alone are not sufficient. An active request may
+        publish a matching prefix without freeing a single page.
+        """
+        return self._epoch, self._lease_epoch, self._drain[1]
 
     @property
     def host_free(self):
@@ -207,6 +217,7 @@ class RadixKV:
             self.ref_cnt[page] -= 1
         else:
             self.ref_cnt[page] += 1
+        self._lease_epoch += 1
         self._log("cache_ref", rid=req.request_id, page=page, version=self.versions[page],
                   refs=self.ref_cnt[page], action=action)
         self._refresh(self._owner[page])
@@ -221,6 +232,7 @@ class RadixKV:
             self._free.append(page)
 
     def _watch(self, fence, pages, callback):
+        self._lease_epoch += 1
         for page in pages:
             self._io[page] += 1
             self._refresh(self._owner[page])
@@ -422,6 +434,8 @@ class RadixKV:
             if callback is not None:
                 callback()
             completed += 1
+        if completed:
+            self._lease_epoch += 1
         return completed
 
     def poll(self):
@@ -607,6 +621,8 @@ class RadixKV:
         def complete():
             if cancelled():
                 return
+            # Even a duplicate publication can refresh the LRU order.
+            self._lease_epoch += 1
             parent = self._root
             now = self._clock()
             for i, tokens in enumerate(self._pieces(req, 0, count)):

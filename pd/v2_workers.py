@@ -31,7 +31,8 @@ class CacheWorker:
             gpu_pages=(c.gpu_pages_p if self.rank == 0 else c.gpu_pages_d) or None,
             cpu_pages=c.cpu_pages, gpu_low=c.gpu_low, gpu_high=c.gpu_high,
             cpu_low=c.cpu_low, cpu_high=c.cpu_high, history=c.variant != "A",
-            weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event)
+            weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
+            page_copier=getattr(self, "page_copier", None))
 
     def reset(self, m):
         if self.jobs or self.waiting or (self.rank and (self.inflight or self.imports)):
@@ -162,7 +163,7 @@ class V2Decode(CacheWorker, DecodeWorker):
         self.staged = deque()
         self.retracted = []
         self.rebuilding = {}
-        self.transfers = PageTransfers(self.caches)
+        self.transfers = PageTransfers(self.caches, copier=self.page_copier)
         self.new_policy()
 
     def new_policy(self):
@@ -203,6 +204,10 @@ class V2Decode(CacheWorker, DecodeWorker):
         if job["target"] + self.cfg.efloor_blocks >= kv.total:
             self.fail(rid, "reservation_too_large")
             return True
+        if "refused_at" in job:
+            if job["refused_at"] == kv.admission_epoch:
+                return False
+            del job["refused_at"]
         start = time.monotonic(), time.thread_time()
         if job["hit"] is None:
             hit = kv.acquire(req, session=job["session"], provisional=True)
@@ -236,7 +241,14 @@ class V2Decode(CacheWorker, DecodeWorker):
             job["cpu_pages"] = missing
             self.event("stage_pages", rid, delta=missing)
         elif layer is None or free <= x or not kv.ensure(req, job["target"]):
-            return self.defer(job)
+            self.defer(job)
+            if layer is None and locked and not restored and self.cfg.variant in ("A", "B0"):
+                # A pure L1 hit failed the strict free-page test. Retrying on
+                # every control-loop wakeup just pins and unpins the same
+                # pages. Remember the refusal only AFTER dropping all pins.
+                # Never skip promotion, reclamation, or CPU staging retries.
+                job["refused_at"] = kv.admission_epoch
+            return False
         else:
             self.occupancy(job, x - restored, "reserve")
         kv.confirm(req)
@@ -263,6 +275,7 @@ class V2Decode(CacheWorker, DecodeWorker):
             head = self.jobs[self.waiting[0]]
             self.kv.abort_lookup(head["req"])
             head["hit"] = None
+            head.pop("refused_at", None)
 
     def message(self, m):
         kind, wire = m["kind"], m.get("rid")

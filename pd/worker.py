@@ -52,7 +52,7 @@ class Worker:
             # Compile on still-empty pages before the IPC worker declares readiness.
             for pages in ([0], [0, 1]):
                 payload = self.page_copier.pack(pages)
-                if rank == 1:
+                if rank == 1 or (cfg.variant != "V1" and len(pages) == 1):
                     self.page_copier.unpack(pages, payload)
             torch.cuda.synchronize(self.device)
         self.geometry = [len(self.caches), 2, cfg.block_size,
