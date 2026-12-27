@@ -187,6 +187,7 @@ def device(db, gpu, pid, batches, moves):
         raise ValueError("Missing decode kernels or page gather/scatter kernels")
     return window, meta, samples, traces
 
+
 def overlap(measure, model):
     total = ms(measure)
     shared = ms(intersect(measure, model))
@@ -256,6 +257,8 @@ def summarize(window, meta, samples, traces, batches, steps, convert, events, *,
         for label, a, b in zip(("result_to_runner_end", "runner_end_to_step",
                                  "step_to_submit", "submit_to_runner", "runner_to_gpu"), cuts, cuts[1:]):
             phases[label].append((b-a) / 1e6)
+    # Keep the same transitions for all phases rather than summing independent quantiles.
+    slow = sorted(range(len(same)), key=lambda j: same[j][0]-same[j][1])[:(len(same)+99)//100]
     quiet = list(intersect(same, blank))
     rows = {key: overlap(xs, model) for key, xs in spans.items()}
     rows["history_dma"] = overlap(dma, model)
@@ -267,7 +270,10 @@ def summarize(window, meta, samples, traces, batches, steps, convert, events, *,
                 idle_continuing=stats((b-a)/1e6 for a, b in quiet),
                 other_transitions=stats((b-a)/1e6 for a, b in inactive),
                 dma_in_continuing_ms=ms(intersect(same, dma)),
-                phases={k: stats(values) for k, values in phases.items()})
+                phases={k: stats(values) for k, values in phases.items()},
+                slowest_percent=dict(
+                    gaps=stats((same[j][1]-same[j][0])/1e6 for j in slow),
+                    phases={k: stats(values[j] for j in slow) for k, values in phases.items()}))
     data["poll4"] = poll_windows(events, samples, batches, convert, quiet)
     data["idle_no_active_decode"] = no_decode_work(events, convert, window, blank)
     if keep:
@@ -280,7 +286,116 @@ def summarize(window, meta, samples, traces, batches, steps, convert, events, *,
     return data
 
 
-def build(path, folder, gpu, *, keep=False):
+def result_calls(db, gpu, pid, samples):
+    """Match sampled tokens to host APIs using process and correlation ID.
+
+    GPU execution may finish after the host returns from a pinned copy.
+    Reject ambiguous joins instead of assuming alternating API calls.
+    """
+    markers = db.execute(
+        "SELECT globalTid,count(*) FROM NVTX_EVENTS WHERE text LIKE 'ts-clock:%' "
+        "GROUP BY globalTid ORDER BY count(*) DESC").fetchall()
+    if not markers or (len(markers) > 1 and markers[0][1] == markers[1][1]):
+        raise ValueError("Cannot identify controller thread from periodic markers")
+    control = markers[0][0]
+    copies = db.execute("""
+        SELECT m.start,m.end,m.bytes,r.start,r.end,r.globalTid,k.label
+        FROM CUPTI_ACTIVITY_KIND_MEMCPY m
+        JOIN CUPTI_ACTIVITY_KIND_RUNTIME r
+          ON r.correlationId=m.correlationId AND (r.globalTid >> 24 << 24)=m.globalPid
+        JOIN ENUM_CUDA_MEM_KIND k ON m.dstKind=k.id
+        WHERE m.deviceId=? AND m.globalPid=? AND m.start>=0
+              AND m.copyKind=2 AND m.bytes<=?
+        ORDER BY m.start
+    """, (gpu, pid, max(size for _, _, size in samples))).fetchall()
+    if ([c[:3] for c in copies] != samples or len({c[5] for c in copies}) != 1 or
+            copies[0][5] == control or len({c[6] for c in copies}) != 1):
+        raise ValueError("Cannot uniquely identify D token return calls")
+    destroys = db.execute("""
+        SELECT r.start,r.end FROM CUPTI_ACTIVITY_KIND_RUNTIME r
+        JOIN StringIds s ON r.nameId=s.id
+        WHERE globalTid=? AND start>=0 AND s.value GLOB 'cudaEventDestroy*'
+        ORDER BY start
+    """, (control,)).fetchall()
+    return copies[0][6], [c[3:5] for c in copies], destroys
+
+
+def chunk_returns(imports, events, convert, destroys):
+    """Match the single FIFO import stream to D confirmations, independent of CPU API order."""
+    chunks, commits, latest = [], {}, {}
+    for e in events:
+        if e["kind"] != "state":
+            continue
+        rid = e["rid"]
+        if e["state"] == "received_chunk":
+            expected = chunks[latest[rid]]["chunk_seq"] + 1 if rid in latest else 0
+            if e["chunk_seq"] != expected:
+                raise ValueError("Non-contiguous chunk sequence")
+            latest[rid] = len(chunks)
+            chunks.append(e)
+        elif e["state"] == "commit":
+            commits[rid] = convert(e["time"])
+    if len(chunks) != len(imports) or set(latest) - set(commits):
+        raise ValueError("Expected one D import kernel per received chunk and a final commit")
+
+    slow = [(a, b) for a, b in destroys if b-a >= 500_000]
+    windows = defaultdict(list)
+    commits_ms = []
+    for i, (e, (_, end)) in enumerate(zip(chunks, imports)):
+        t = convert(e["time"])
+        if t < end or commits[e["rid"]] < t:
+            raise ValueError("Inconsistent import, confirmation or commit timestamps")
+        hit = ms(intersect([(end, t)], slow)) >= .5
+        windows["first" if not e["chunk_seq"] else "later"].append((end, t, hit))
+        if latest[e["rid"]] == i:
+            windows["last"].append((end, t, hit))
+            if hit:
+                commits_ms.append((commits[e["rid"]]-t)/1e6)
+    result = {"last_hit_to_commit": stats(commits_ms)}
+    for key, rows in windows.items():
+        hits = union(sorted((a, b) for a, b, hit in rows if hit))
+        result[key] = dict(count=len(rows), affected=sum(hit for _, _, hit in rows),
+                           destroy_union_ms=ms(intersect(hits, slow)),
+                           kernel_to_confirmation=stats((b-a)/1e6 for a, b, _ in rows))
+    return result
+
+
+def result_wait(meta, samples, batches, destination, calls, destroys):
+    """Report co-timing separately from time that falls between batches."""
+    if (len(calls) != len(samples) or any(a >= b for a, b in calls) or
+            any(x[1] > y[0] for x, y in zip(calls, calls[1:]))):
+        raise ValueError("Expected ordered token return calls on a single thread")
+    # A host call lasting at least 0.5 ms is long relative to a typical handoff.
+    long_calls = [(a, b) for a, b in destroys if b-a >= 500_000]
+    affected, co_end = set(), 0
+    j = 0
+    for a, b in long_calls:
+        while j < len(calls) and calls[j][1] <= a:
+            j += 1
+        k = j
+        while k < len(calls) and calls[k][0] < b:
+            affected.add(k)
+            if 0 <= b - calls[k][1] <= 50_000:
+                co_end += 1
+            k += 1
+    gaps = {i: (samples[i][1], meta[i+1][0]) for i in range(len(batches)-1)
+            if not set(batches[i]["rids"]).isdisjoint(batches[i+1]["rids"])}
+    tail = sorted(gaps, key=lambda i: gaps[i][0] - gaps[i][1])[:(len(gaps)+99)//100]
+
+    def by_exposure(exposed):
+        return stats((b-a)/1e6 for i, (a, b) in gaps.items() if (i in affected) == exposed)
+
+    return dict(destination=destination, samples=len(calls),
+                min_bytes=min(c[2] for c in samples), max_bytes=max(c[2] for c in samples),
+                gpu_dma_ms=ms((a, b) for a, b, _ in samples),
+                host_call_ms=ms(calls), long_destroy_calls=len(long_calls),
+                long_destroy_ms=ms(long_calls), with_token_call_ms=ms(intersect(long_calls, calls)),
+                ended_within_50us=co_end, in_continuing_ms=ms(intersect(long_calls, list(gaps.values()))),
+                gap_with_overlap=by_exposure(True), gap_without_overlap=by_exposure(False),
+                tail_count=len(tail), tail_with_overlap=sum(i in affected for i in tail))
+
+
+def build(path, folder, gpu, *, keep=False, runtime=False):
     run, batches, steps, moves, events = read_events(folder)
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -288,9 +403,15 @@ def build(path, folder, gpu, *, keep=False):
     try:
         pid, convert = markers(db)
         window, meta, samples, traces = device(db, gpu, pid, batches, moves)
+        if runtime:
+            destination, calls, destroys = result_calls(db, gpu, pid, samples)
+            delivery = result_wait(meta, samples, batches, destination, calls, destroys)
+            delivery["imports"] = chunk_returns(traces["import"], events, convert, destroys)
     finally:
         db.close()
     data = summarize(window, meta, samples, traces, batches, steps, convert, events, keep=keep)
+    if runtime:
+        data["token_return"] = delivery
     data.update(device=gpu, seed=run["seed"], plan_sha256=run["plan_sha256"],
                 reuse=run["reset"]["reuse_evicted_pages"], requests=run["requests"])
     return data
@@ -302,9 +423,10 @@ def main():
     parser.add_argument("attempt", type=Path)
     parser.add_argument("--device", required=True, type=int)
     parser.add_argument("--timeline", action="store_true")
+    parser.add_argument("--runtime", action="store_true", help="Join sample copies to CPU CUDA calls")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    data = build(args.sqlite, args.attempt, args.device, keep=args.timeline)
+    data = build(args.sqlite, args.attempt, args.device, keep=args.timeline, runtime=args.runtime)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(data, allow_nan=False) + "\n", encoding="utf-8")
     print(data["mode"], data["batches"], data["activity"]["history_dma"], data["idle_continuing"])

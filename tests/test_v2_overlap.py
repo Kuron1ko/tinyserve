@@ -2,7 +2,8 @@ import sqlite3
 import unittest
 
 from scripts.analyze_v2_overlap import (
-    decode_window, holes, intersect, markers, no_decode_work, overlap, summarize, union,
+    chunk_returns, decode_window, holes, intersect, markers, no_decode_work, overlap, result_calls, result_wait,
+    summarize, union,
 )
 
 
@@ -47,6 +48,10 @@ class OverlapTest(unittest.TestCase):
         result = summarize(decode_window(meta, samples, batches), meta, samples, trace,
                            batches, steps, int, events)
         self.assertEqual(result["continuing"]["n"], 1)
+        tail = result["slowest_percent"]
+        self.assertEqual(tail["gaps"]["n"], 1)
+        self.assertAlmostEqual(tail["gaps"]["mean_ms"],
+                               sum(phase["mean_ms"] for phase in tail["phases"].values()))
         self.assertEqual(result["continuing"]["total_ms"], 4e-6)
         self.assertEqual(result["other_transitions"]["total_ms"], 10e-6)
         self.assertEqual(result["idle_continuing"]["total_ms"], 2e-6)
@@ -55,6 +60,66 @@ class OverlapTest(unittest.TestCase):
             decode_window(meta, samples[:-1], batches)
         with self.assertRaisesRegex(ValueError, "Unmatched"):
             decode_window(meta, [(3, 4, 16)] + samples[1:], batches)
+
+    def test_host_call_overlap_does_not_imply_a_gap(self):
+        meta = [(0, 1, 88), (4_000_000, 4_000_001, 88), (7_000_000, 7_000_001, 88)]
+        samples = [(2_000_000, 2_001_000, 8), (6_000_000, 6_001_000, 8), (8_000_000, 8_001_000, 8)]
+        calls = [(5, 2_010_000), (4_000_002, 4_000_010), (7_000_002, 7_000_010)]
+        batches = [dict(rids=["a"])] * 3
+        d = result_wait(meta, samples, batches, "Pageable", calls,
+                        [(1_000_000, 2_030_000), (3_000_000, 3_499_999)])
+        self.assertEqual(d["long_destroy_calls"], 1)
+        self.assertAlmostEqual(d["gpu_dma_ms"], .003)
+        self.assertAlmostEqual(d["with_token_call_ms"], 1.01)
+        self.assertAlmostEqual(d["in_continuing_ms"], .029)
+        self.assertEqual(d["ended_within_50us"], 1)
+        self.assertEqual((d["tail_count"], d["tail_with_overlap"]), (1, 1))
+        self.assertEqual(d["gap_without_overlap"]["n"], 1)
+        self.assertEqual(result_wait(meta, samples, batches, "Pinned", calls, [])["gap_with_overlap"], {"n": 0})
+
+    def test_runtime_correlation_ids_are_process_scoped(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE NVTX_EVENTS(globalTid,start,text);
+            INSERT INTO NVTX_EVENTS VALUES (16777217,1,'ts-clock:100');
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(
+                start,end,bytes,correlationId,deviceId,globalPid,copyKind,dstKind);
+            INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (5,9,8,1,1,16777216,2,1);
+            CREATE TABLE ENUM_CUDA_MEM_KIND(id,label);
+            INSERT INTO ENUM_CUDA_MEM_KIND VALUES (1,'Pinned');
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start,end,globalTid,correlationId,nameId);
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES
+                (1,2,16777218,1,2), (3,8,33554434,1,2), (4,6,16777217,2,1);
+            CREATE TABLE StringIds(id,value);
+            INSERT INTO StringIds VALUES (1,'cudaEventDestroy_v3020');
+        """)
+        args = (db, 1, 16777216, [(5, 9, 8)])
+        self.assertEqual(result_calls(*args), ("Pinned", [(1, 2)], [(4, 6)]))
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (1,2,16777218,1,2)")
+        with self.assertRaisesRegex(ValueError, "uniquely"):
+            result_calls(*args)
+
+    def test_imports_match_fifo_and_do_not_sum_overlapping_windows(self):
+        def chunk(rid, seq, t):
+            return dict(kind="state", state="received_chunk", rid=rid, chunk_seq=seq, time=t)
+
+        events = [chunk("x", 0, 100), chunk("x", 1, 900_000), chunk("y", 0, 950_000),
+                  dict(kind="state", state="commit", rid="x", time=1_000_000),
+                  dict(kind="state", state="commit", rid="y", time=1_200_000)]
+        imports = [(0, 50), (150, 250), (300, 400)]
+        result = chunk_returns(imports, events, int, [(500, 800_500)])
+        self.assertEqual(result["last"]["affected"], 2)
+        self.assertEqual(result["first"]["affected"], 1)
+        self.assertEqual(result["later"]["affected"], 1)
+        self.assertAlmostEqual(result["last"]["destroy_union_ms"], .8)
+        self.assertAlmostEqual(result["last_hit_to_commit"]["max_ms"], .25)
+        with self.assertRaisesRegex(ValueError, "one D import"):
+            chunk_returns(imports[:-1], events, int, [])
+        with self.assertRaisesRegex(ValueError, "chunk sequence"):
+            chunk_returns(imports, events[1:], int, [])
+        with self.assertRaisesRegex(ValueError, "timestamps"):
+            chunk_returns([(0, 101)] + imports[1:], events, int, [])
 
     def test_no_request_after_last_token(self):
         def token(rid, index, t):
