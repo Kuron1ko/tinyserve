@@ -228,6 +228,18 @@ CUDA_VISIBLE_DEVICES=0 python scripts/check_v2_rope.py \
 
 [双卡服务对照及复算步骤](docs/V2_ROPE.md)分别报告同版本算子开关和相邻版本调度策略的差异。
 
+### 5.4 V2 的 RMSNorm 融合
+
+可在 V2 服务器启动时添加 `--fused-rms 1`。P、D 同时使用，默认关闭。当前支持 BF16、隐藏维度为 256 的整数倍的模型，例如本项目的 Qwen2.5-1.5B。矩阵使用顶层整数 `fused_rms`，改变后重启服务。它与 `--fused-rope` 可独立切换。
+
+[长上下文和整轮回放对照](docs/V2_RMS.md)固定启用 RoPE 融合，再单独开关 RMSNorm 融合。以下命令会在单张 GPU 上核对两种执行路径。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/check_v2_rope.py --rms \
+  --model "$PWD/models/Qwen2.5-1.5B" --rounds 6 --repeats 10 \
+  --output artifacts/rmscheck.json
+```
+
 ## 6. 常见问题
 
 | 现象 | 检查方式 |
