@@ -79,7 +79,12 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
                 prompt = body["prompt"]
                 if isinstance(prompt, str):
                     ids = tokenizer.encode(prompt)
-                elif isinstance(prompt, list) and all(type(t) is int and 0 <= t < len(tokenizer) for t in prompt):
+                elif isinstance(prompt, list):
+                    # Some tokenizers cross the Python/Rust boundary for len().
+                    # Do it once per request, not once per ID on the HTTP loop.
+                    vocab_size = len(tokenizer)
+                    if not all(type(t) is int and 0 <= t < vocab_size for t in prompt):
+                        raise ValueError("prompt must be text or token IDs")
                     ids = prompt
                 else:
                     raise ValueError("prompt must be text or token IDs")

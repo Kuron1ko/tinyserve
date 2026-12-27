@@ -1406,7 +1406,10 @@ class ModelRunner:
         if not rows:
             return [], None
         sampling_batch = batch if len(rows) == len(batch) else [s for s in batch if s.completes_prompt]
-        logits = self.model.logits(hidden[rows])
+        # Consecutive decode rows precede padding in a captured graph. A
+        # slice avoids constructing and transferring an index tensor per step.
+        selected = hidden[:len(rows)] if rows == list(range(len(rows))) else hidden[rows]
+        logits = self.model.logits(selected)
         return sample(logits, [s.req.params for s in sampling_batch]), logits
 
 ### ENGINE

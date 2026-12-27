@@ -473,6 +473,7 @@ class DecodeWorker(Worker):
         if len(result["tokens"]) != len(batch):
             raise RuntimeError("Decode output count differs from in-flight batch")
         self.inflight, self.decode_result = [], None
+        timing = result.get("timing", {})
         for item, token in zip(batch, result["tokens"]):
             rid = item.req.request_id
             job = self.jobs[rid]
@@ -480,7 +481,8 @@ class DecodeWorker(Worker):
                 self.reap(rid)
                 continue
             item.req.num_computed_tokens += 1
-            self.event("decode_step", rid, tokens=1)
+            self.event("decode_step", rid, tokens=1, **timing)
+            timing = {}  # batch timing belongs to the first surviving row
             self.emit(job, token)
 
     def close(self):

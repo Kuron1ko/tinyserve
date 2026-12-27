@@ -8,6 +8,7 @@ controller on a separate thread. Tests may start a background executor instead.
 """
 import queue
 import threading
+import time
 import traceback
 
 import torch
@@ -108,13 +109,16 @@ class DecodeExecutor:
                     batch, queues, ready_events = task
                     for ready in ready_events:
                         stream.wait_event(ready)
+                    start, cpu = time.monotonic(), time.thread_time()
                     if self.profile:
                         tokens, _ = self.profile.run(self.runner, batch, queues)
                     else:
                         tokens, _ = self.runner.run(batch)
                     done = torch.cuda.Event()
                     done.record(stream)
-                    self.results.put(dict(tokens=tokens, done=done))
+                    self.results.put(dict(tokens=tokens, done=done,
+                                          timing=dict(runner_start=start, runner_end=time.monotonic(),
+                                                      runner_cpu_ms=(time.thread_time()-cpu)*1000)))
                 # Shutdown only. The controller must not tear down KV or CUDA
                 # while this thread still has outstanding writes/reads.
                 stream.synchronize()
