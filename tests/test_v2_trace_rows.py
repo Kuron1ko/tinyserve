@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.check_v2_trace_rows import export_plan, headroom_cases, trace, validate
+from scripts.check_v2_trace_rows import _decode_inputs, export_plan, headroom_cases, trace, validate
 
 
 class TraceRowTests(unittest.TestCase):
@@ -41,6 +41,52 @@ class TraceRowTests(unittest.TestCase):
         validate(plan, self.inputs)
         self.assertEqual(plan["turns"][1]["batches"], [[(False, 0, 30, 30), (True, 256, 19, 275)]])
         self.assertEqual(plan["decode"], [[(False, 31, 0), (True, 275, None)], [(True, 276, 1)]])
+
+    def test_drained_queue_restarts_from_recomputed_token_then_uses_gpu_rows(self):
+        self.events.insert(-1, dict(kind="token", role="D", rid="target", index=1, token_id=2))
+        self.events[-1].update(batch_id=3, rids=["target", "peer"], lookahead=False, future_rows=0)
+        self.events.append(dict(kind="decode_batch", rid=None, batch_id=4, rids=["peer", "target"],
+                                lookahead=True, future_rows=2))
+        results = [json.loads(x) for x in (self.root / "results.jsonl").read_text().splitlines()]
+        results[1]["output_token_ids"].append(4)
+        self.write("results", results)
+        self.write("events", self.events)
+        case = trace(self.root, "x", 1, 3)
+        path = self.root / "restart.json"
+        export_plan(path, {"probe": case})
+        replay = json.loads(path.read_bytes())["probe"]
+        validate(replay, self.inputs)
+        self.assertEqual(replay["decode_restarts"], [1])
+        _, host, gpu = replay["decode"]
+        self.assertEqual(host, [[True, 276, None], [False, 32, None]])
+        self.assertEqual(gpu, [[False, 33, 1], [True, 277, 0]])
+        previous = object()
+        self.assertEqual(_decode_inputs(host, 17, previous), ((17, 1), None))
+        self.assertEqual(_decode_inputs(gpu, 29, previous), ((-2, -1), previous))
+        for bad in ([], [0], [2], [1, 1], [3]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "decode|restart"):
+                validate(dict(replay, decode_restarts=bad), self.inputs)
+        host[1][2] = 0
+        with self.assertRaisesRegex(ValueError, "pending rows"):
+            validate(replay, self.inputs)
+
+    def test_reject_unproved_drain_or_incomplete_batch_trace(self):
+        self.events[-1].update(batch_id=3, lookahead=False, future_rows=0)
+        with self.assertRaisesRegex(ValueError, "published token"):
+            self.load()
+        self.events.insert(-1, dict(kind="token", role="D", rid="target", index=1, token_id=8))
+        with self.assertRaisesRegex(ValueError, "published token"):
+            self.load()
+        self.events[-2]["token_id"] = 2
+        self.events[-1]["future_rows"] = 1
+        with self.assertRaisesRegex(ValueError, "future rows"):
+            self.load()
+        self.events[-1].update(future_rows=0, batch_id=4)
+        with self.assertRaisesRegex(ValueError, "decode batch"):
+            self.load()
+        self.events.insert(-1, dict(kind="decode_batch", rid=None, rids=["peer"], lookahead=False))
+        with self.assertRaisesRegex(ValueError, "consecutive target"):
+            self.load()
 
     def test_reject_unknown_history_or_missing_dependent_row(self):
         self.inputs["target"][0] = 3

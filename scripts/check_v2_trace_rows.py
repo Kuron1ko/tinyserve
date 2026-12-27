@@ -67,7 +67,8 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
         raise ValueError("Ambiguous or incomplete session")
     target = chain[-1]
     batches, hits, decode, submitted = defaultdict(list), {}, [], Counter()
-    previous = []
+    previous, restarts, published, batch_id = [], [], None, 0
+    target_bytes = target.encode()
     # A first turn can reuse a page produced by a different session.
     # Track that page's original allocation, not merely a matching digest.
     owners, origins, allocated = {}, defaultdict(list), Counter()
@@ -76,11 +77,14 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
         tags += (b'"cache_ref"',)
     with (directory / "events.jsonl").open("rb", buffering=1024 * 1024) as stream:
         for line in stream:
-            if not any(k in line for k in tags):
+            if not any(k in line for k in tags) and not (
+                    len(decode) < steps and b'"token"' in line and target_bytes in line):
                 continue
             e = json.loads(line)
             rid = e["rid"]
-            if e["kind"] == "cache_ref" and e["role"] == "P":
+            if e["kind"] == "token" and e.get("role") == "D" and rid == target:
+                published = e["index"], e["token_id"]
+            elif e["kind"] == "cache_ref" and e["role"] == "P":
                 key = e["page"], e["version"]
                 if e["action"] == "allocate":
                     owners[key] = rid, allocated[rid]
@@ -93,11 +97,26 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
                 batches[e["start_s"]].append((rid, e["start"], e["tokens"]))
             elif e["kind"] == "decode_batch" and len(decode) < steps:
                 ids = e["rids"]
+                batch_id += 1
+                if (not ids or len(set(ids)) != len(ids) or e.get("batch", len(ids)) != len(ids)
+                        or e.get("batch_id", batch_id) != batch_id or type(e.get("lookahead")) is not bool):
+                    raise ValueError("Missing or invalid decode batch")
+                # OverlapSchedule only borrows rows from the pending launch.
+                # After the queue drains, even recurring rows are host IDs.
+                sources = {r: i for i, r in enumerate(previous)} if e["lookahead"] else {}
+                futures = sum(r in sources for r in ids)
+                if (e["lookahead"] and not previous) or e.get("future_rows", futures) != futures:
+                    raise ValueError("Inconsistent decode future rows")
                 if target in ids:
-                    if decode and (not e["lookahead"] or target not in previous):
-                        raise ValueError("Expected consecutive lookahead batches")
-                    decode.append([(r == target, rows[r]["input_tokens"] + submitted[r],
-                                    previous.index(r) if r in previous else None) for r in ids])
+                    if decode and target not in previous:
+                        raise ValueError("Expected consecutive target decode batches")
+                    if decode and not e["lookahead"]:
+                        index = len(decode)
+                        if published != (index, rows[target]["output_token_ids"][index]):
+                            raise ValueError("Missing published token before decode restart")
+                        restarts.append(index)
+                    decode.append([(r == target, rows[r]["input_tokens"] + submitted[r], sources.get(r))
+                                   for r in ids])
                 previous = ids
                 submitted.update(ids)
     resident = hits[target, "D"] if steps else 0
@@ -118,6 +137,8 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
         if rid in sources:
             turns[-1]["source_turns"] = sources[rid]
     case = dict(turns=turns, decode=decode, expected=rows[target]["output_token_ids"][:steps+1])
+    if restarts:
+        case["decode_restarts"] = restarts
     if resident:
         case["substituted_d_pages"] = resident
     return case
@@ -178,10 +199,28 @@ def validate(case, inputs):
         if (producer["cached"] >= end or end > len(old)
                 or inputs[producer["digest"]][:end] != old[:end]):
             raise ValueError("D page does not match the producer's computed prefix")
+    restarts = case.get("decode_restarts", [])
+    if (any(type(i) is not int or not 0 < i < len(case["decode"]) for i in restarts)
+            or restarts != sorted(set(restarts))):
+        raise ValueError("Invalid decode restart indices")
     for i, batch in enumerate(case["decode"]):
         (start, source), = [(s, prev) for active, s, prev in batch if active]
-        if start != len(old) + i or (i and (source is None or not case["decode"][i-1][source][0])):
+        if i in restarts and any(prev is not None for _, _, prev in batch):
+            raise ValueError("Decode restart cannot reference pending rows")
+        if i:
+            for active, _, prev in batch:
+                if prev is not None and (type(prev) is not int or not 0 <= prev < len(case["decode"][i-1])
+                                         or case["decode"][i-1][prev][0] != active):
+                    raise ValueError("Invalid decode predecessor")
+        if start != len(old) + i or (source is None) != (i == 0 or i in restarts):
             raise ValueError("Invalid decode cursor or predecessor")
+
+
+def _decode_inputs(rows, latest, prior):
+    # Recompute the host token locally. Never feed recorded outputs into replay.
+    ids = tuple(-prev-1 if prior is not None and prev is not None else latest if active else 1
+                for active, _, prev in rows)
+    return ids, prior if any(x < 0 for x in ids) else None
 
 
 def _run_prefill(runner, batch, prefill_tiles):
@@ -267,9 +306,8 @@ def replay(runner, inputs, case, mode, *, prefill_tiles=None):
     for rows in case["decode"]:
         # New filler peers do not have GPU predecessors. Give them token 1.
         batch = prepare([(active, s, 1, 1) for active, s, _ in rows])
-        src = tuple(-prev-1 if prior is not None and prev is not None else tokens[0] if active else 1
-                    for active, _, prev in rows)
-        prior, scores = runner.run(batch, overlap_ids=src, previous_tokens=prior)
+        src, previous = _decode_inputs(rows, tokens[-1], prior)
+        prior, scores = runner.run(batch, overlap_ids=src, previous_tokens=previous)
         idx, = [i for i, r in enumerate(rows) if r[0]]
         tokens.append(int(prior[idx]))
         logits.append(scores[idx])
@@ -331,7 +369,8 @@ def headroom_cases(roots, *, recency=False):
 
 
 def export_plan(path, cases):
-    shapes = {name: {k: c[k] for k in ("turns", "decode", "substituted_d_pages", "decode_sources") if k in c}
+    shapes = {name: {k: c[k] for k in ("turns", "decode", "substituted_d_pages", "decode_sources",
+                                       "decode_restarts") if k in c}
               for name, c in cases.items()}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(shapes, separators=(",", ":")), encoding="utf-8")
