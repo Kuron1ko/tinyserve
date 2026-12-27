@@ -49,9 +49,23 @@ def optimization_plans(expansion, limited):
                     decode_execution="graph", attention_backend="triton_split_decode", cache_event_batch=1,
                     suites=[dict(name="gpu", rate=30, seeds=seeds, variants=order.split())])
 
+    def history(port, seeds, order, **settings):
+        plan = warm(port, seeds, order)
+        plan["cache_event_batch"] = 32
+        plan["settings"].update(settings)
+        return plan
+
     return {
         "warm01": warm(8110, [0, 1, 2], "A B0 B C D"),
         "warm23": warm(8111, [3, 4], "C D A B0 B"),
+        "inline01": history(8110, [0, 1, 2], "A B0 B C D", async_history=0),
+        "inline23": history(8111, [3, 4], "C D A B0 B", async_history=0),
+        "fifo01": history(8110, [0, 1, 2], "A B0 B C D", async_history=1),
+        "fifo23": history(8111, [3, 4], "C D A B0 B", async_history=1),
+        "pool01": history(8110, [0, 1, 2], "A B0 B C D", async_history=0, retain_warm_pages=1),
+        "pool23": history(8111, [3, 4], "C D A B0 B", async_history=0, retain_warm_pages=1),
+        "return23": dict(history(8111, SEEDS, "C D", async_history=0),
+                         roots_file="artifacts/plans/revisit_holdout.roots"),
         "wait01": dict(expansion, url="http://127.0.0.1:8110", save_token_ids=True,
                        suites=paired("expand", "C", lambda f: dict(sizes, recovery_wait_weight=float(f)),
                                      first_turn_only=True)),
