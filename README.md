@@ -213,6 +213,20 @@ python tests/smoke_v2_recovery.py --trace artifacts/lab/events.jsonl --output ar
 
 [逐版结果和复算命令](docs/V2_INPUT_AND_RESERVATION.md)使用 `--input-staging prefill` 做预留开关对照。缩减预留会改变准入时序，V2.0 的 TTFT 有回退，未设为默认。[L2 近期访问保护三组对照](docs/V2_OPTIMIZATION.md#v23-主存近期访问保护)中，主压力组减少了 P 端重算，但首 token 尾延迟上升，默认仍关闭。
 
+### 5.3 V2 旋转位置编码与 KV 写入融合
+
+在 V2 的服务启动命令中加入 `--fused-rope 1`，P、D 同时启用 Triton 融合算子。原版用 `--fused-rope 0`，也是默认值。两端必须使用相同设置。D 捕获 CUDA Graph 后需要重启才能切换，不能用 `/v2/reset` 修改。实验矩阵使用顶层整数 `fused_rope`。
+
+使用以下命令在一张空闲卡上检查模型的有效 KV、logits 和贪心结果，并测量固定批次的耗时。只做正确性检查可追加 `--repeats 0`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/check_v2_rope.py \
+  --model "$PWD/models/Qwen2.5-1.5B" --rounds 6 --repeats 10 \
+  --output artifacts/ropecheck.json
+```
+
+[双卡服务对照及复算步骤](docs/V2_ROPE.md)分别报告同版本算子开关和相邻版本调度策略的差异。
+
 ## 6. 常见问题
 
 | 现象 | 检查方式 |

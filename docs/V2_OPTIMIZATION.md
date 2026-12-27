@@ -818,6 +818,19 @@ for id in recency01 recency23; do
 done
 ```
 
+## V2.0 旋转位置编码与 KV 写入融合，V2.1 至 V2.3 同配置复测
+
+[完整记录与复算命令](V2_ROPE.md)同时列出开关对照、逐版对照、扩页压力和独立回访。实现包括[持页阶段统计](https://github.com/Kuron1ko/tinyserve/commit/729e69233f1e919270e2a265089b66262108a023)、[可关闭融合算子和原形状回放](https://github.com/Kuron1ko/tinyserve/commit/a58d184c56d21bf9472a7435ae53618a3edab010)、[容量对照](https://github.com/Kuron1ko/tinyserve/commit/cfb19f50a5d9100f35a94f3b937930ad05d39e3d)以及未计入服务测量的[叶节点刷新去重](https://github.com/Kuron1ko/tinyserve/commit/9d2ed829b9ba3f92e52b4dc81cb93fae6fe190ff)。
+
+在同一版本切换 `--fused-rope`，B0 至 D 的平均 ITL 下降 5.89%～7.56%，20 对全部改善。B、C 的平均 TTFT 分别上升 6.29%、7.36%，保留默认关闭。主组 28 对输出分歧对应的 56 个形状均复现，形状固定后开关两侧结果一致。
+
+| 版本 | 对照和观察 |
+|---|---|
+| V2.0 | 同开融合，D 96 页时 A → B0 平均 TTFT 降 5.37%，P99 升 11.42%。五轮最慢的请求都遇到两个长上下文合占 93 页 |
+| V2.1 | B0 → B 平均 TTFT 在融合关和开两组分别下降 20.21% 和 12.25%，十对同向 |
+| V2.2 | 单页扩容专项 B → C 写回 605 → 225 页，TPOT P99 降 8.66%，ITL P99 升 4.52%。写回减少来自独立前缀，未触发重复抢占 |
+| V2.3 | 同开融合，C → D 主组 TTFT P99 降 10.43%，独立回访升 10.46%。L1 重载后再驱逐减少，L2 删除本地最后一份后仍有较多重收 |
+
 ## 复算入口
 
 ### 从冻结数据重建
