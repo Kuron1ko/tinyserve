@@ -1,0 +1,42 @@
+--- a/pd/v2_workers.py
++++ b/pd/v2_workers.py
+@@ -18,6 +18,11 @@
+ from .v2_storage import PageTransfers
+
+
++def _ts_mark():
++    for _ in range(3):
++        torch.cuda.nvtx.mark(f"ts-clock:{time.monotonic_ns()}")
++
++
+ class CacheWorker:
+     def __init__(self, *args):
+         super().__init__(*args)
+@@ -58,9 +63,16 @@
+             self.scheduler = deepcopy(self.empty_scheduler)
+             self.pressure.update(0)
+         self.last_metrics = 0
++        if self.rank:
++            torch.cuda.profiler.start()
++            self._ts_batches = 0
++            _ts_mark()
+         self.event("reset", generation=m["generation"])
+
+     def close(self):
++        if self.rank and hasattr(self, "_ts_batches"):
++            _ts_mark()
++            torch.cuda.profiler.stop()
+         try:
+             self.kv.transfers.close_dispatch()
+         finally:
+@@ -766,6 +778,10 @@
+             if len(batch) == min(self.cfg.max_num_seqs, self.cfg.max_batched_tokens):
+                 break
+         if batch:
++            if hasattr(self, "_ts_batches"):
++                if self._ts_batches % 64 == 0:
++                    _ts_mark()
++                self._ts_batches += 1
+             self.inflight = batch
+             self.event("decode_batch", batch=len(batch), rids=[item.req.request_id for item in batch])
+             self.forward_start = time.monotonic()
