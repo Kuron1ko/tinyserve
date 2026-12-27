@@ -30,6 +30,33 @@ from pd.agentic import token_digest
 PAGE = 256
 
 
+def _first_turn_sources(target, hits, origins):
+    """Resolve a first-turn prefix even when concurrent publishers won different pages."""
+    order, positions, sources, visiting = [], {}, {}, set()
+
+    def visit(rid):
+        if rid in positions:
+            return positions[rid]
+        if rid in visiting or len(origins[rid]) != hits.get((rid, "P")):
+            raise ValueError("Cannot prove physical prefix source")
+        visiting.add(rid)
+        pages = []
+        for index, owner in enumerate(origins[rid]):
+            # Allocations are numbered relative to the producer's own uncached suffix.
+            if owner is None or hits.get((owner[0], "P")) != index - owner[1]:
+                raise ValueError("Cannot prove physical prefix source")
+            pages.append(visit(owner[0]))
+        visiting.remove(rid)
+        positions[rid] = len(order)
+        order.append(rid)
+        if pages:
+            sources[rid] = pages
+        return positions[rid]
+
+    visit(target)
+    return order, sources
+
+
 def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_prefix=False):
     rows = {r["request_id"]: r for r in map(json.loads, (directory / "results.jsonl").read_bytes().splitlines())}
     chain = sorted((rid for rid, r in rows.items() if r["client_id"].startswith(prefix)
@@ -74,23 +101,20 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
     resident = hits[target, "D"] if steps else 0
     if len(decode) != steps or (resident and not substitute_prefix):
         raise ValueError("D replay requires a complete transfer and complete batch trace")
-    while shared_source and hits[chain[0], "P"]:
-        # The last contributing peer can itself have inherited earlier pages.
-        # Prove its own prefix is exactly that earlier chain of allocations.
-        n = hits[chain[0], "P"]
-        origin = origins[chain[0]]
-        source = origin[-1][0] if origin and origin[-1] else None
-        shared = hits.get((source, "P"), n)
-        if (source in chain or shared >= n or origin[:shared] != origins[source] or
-                origin[shared:] != [(source, i) for i in range(n - shared)]):
+    sources = {}
+    if shared_source and hits[chain[0], "P"]:
+        order, sources = _first_turn_sources(chain[0], hits, origins)
+        if set(order).intersection(chain[1:]):
             raise ValueError("Cannot prove physical prefix source")
-        chain.insert(0, source)
+        chain = order + chain[1:]
     turns = []
     for rid in chain:
         r = rows[rid]
         plan = [[(k == rid, start, count, rows[k]["input_tokens"]) for k, start, count in batch]
                 for batch in batches.values() if any(k == rid for k, _, _ in batch)]
         turns.append(dict(digest=r["input_sha256"], cached=hits[rid, "P"] * PAGE, batches=plan))
+        if rid in sources:
+            turns[-1]["source_turns"] = sources[rid]
     case = dict(turns=turns, decode=decode, expected=rows[target]["output_token_ids"][:steps+1])
     if resident:
         case["substituted_d_pages"] = resident
@@ -116,10 +140,21 @@ def prompts(path, cases):
 
 def validate(case, inputs):
     old = []
-    for t in case["turns"]:
+    for i, t in enumerate(case["turns"]):
         ids = inputs[t["digest"]]
         pos = t["cached"]
-        if pos % PAGE or pos > len(old) or ids[:pos] != old[:pos]:
+        if "source_turns" in t:
+            if len(t["source_turns"]) * PAGE != pos:
+                raise ValueError("Incomplete page sources")
+            for page, src in enumerate(t["source_turns"]):
+                if type(src) is not int or not 0 <= src < i:
+                    raise ValueError("Invalid source turn")
+                producer = case["turns"][src]
+                end = (page + 1) * PAGE
+                history = inputs[producer["digest"]]
+                if producer["cached"] >= end or end > len(history) or ids[:end] != history[:end]:
+                    raise ValueError("Cached pages do not match producer prefix")
+        elif pos % PAGE or pos > len(old) or ids[:pos] != old[:pos]:
             raise ValueError("Cached pages cannot be reconstructed from the previous turn")
         for batch in t["batches"]:
             (start, count, length), = [(s, n, l) for active, s, n, l in batch if active]
@@ -174,11 +209,23 @@ def replay(runner, inputs, case, mode):
             c[:, 65:free].zero_()
         return result
 
+    # Snapshot just the published pages needed by later rows. A concurrent
+    # producer can recompute overlapping positions without publishing them.
+    needed = defaultdict(set)
     for turn in case["turns"]:
+        for page, src in enumerate(turn.get("source_turns", ())):
+            needed[src].add(page)
+    saved = {}
+    for i, turn in enumerate(case["turns"]):
         current = Request("current", inputs[turn["digest"]], params)
         current.num_cached_tokens = turn["cached"]
+        for page, src in enumerate(turn.get("source_turns", ())):
+            for cache, data in zip(caches, saved[src, page]):
+                cache[:, page+1].copy_(data)
         for batch in turn["batches"]:
             samples, scores = runner.run(prepare(batch))
+        for page in needed[i]:
+            saved[i, page] = [c[:, page+1].clone() for c in caches]
         finished = [active for active, s, n, length in batch if s+n == length]
         index = finished.index(True)
     tokens, logits = [samples[index]], [scores[index]]

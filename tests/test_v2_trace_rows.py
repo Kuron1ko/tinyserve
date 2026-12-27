@@ -108,6 +108,35 @@ class TraceRowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "physical prefix"):
             trace(self.root, "c", 0, 0, shared_source=True)
 
+    def test_concurrent_publishers_can_mix_pages_from_overlapping_suffixes(self):
+        # b and c both computed page 1, but only b published it. The target
+        # needs b's page 1 and c's page 2, which includes attention to c's page 1.
+        events, results, inputs = [], [], {}
+        for i, (rid, hits, fresh) in enumerate([
+                ("a", [], [1]), ("b", [1], [2]), ("c", [1], [3, 4]), ("d", [1, 2, 4], [5])]):
+            length = (len(hits) + len(fresh)) * 256
+            inputs[rid] = [1] * length
+            results.append(dict(request_id=rid, client_id=rid+"-0", turn=0,
+                                input_tokens=length, input_sha256=rid, output_token_ids=[8]))
+            for page in hits + fresh:
+                events.append(dict(kind="cache_ref", role="P", rid=rid, page=page, version=1,
+                                   action="hit" if page in hits else "allocate"))
+            events.append(dict(kind="cache_lookup", role="P", rid=rid, l1_pages=len(hits), l2_pages=0))
+            events.append(dict(kind="prefill_step", start_s=i, rid=rid, start=len(hits)*256, tokens=len(fresh)*256))
+        self.write("results", results)
+        self.write("events", events)
+        case = trace(self.root, "d", 0, 0, shared_source=True)
+        self.assertEqual([t["digest"] for t in case["turns"]], list("abcd"))
+        self.assertEqual(case["turns"][-1]["source_turns"], [0, 1, 2])
+        validate(case, inputs)
+        inputs["c"][300] = 2
+        with self.assertRaisesRegex(ValueError, "producer prefix"):
+            validate(case, inputs)
+        events[-4]["page"] = 3  # same producer, wrong logical position
+        self.write("events", events)
+        with self.assertRaisesRegex(ValueError, "physical prefix source"):
+            trace(self.root, "d", 0, 0, shared_source=True)
+
     def test_headroom_pair_stops_at_first_different_token(self):
         original = self.root
         rows = [json.loads(x) for x in (original / "results.jsonl").read_text().splitlines()]
