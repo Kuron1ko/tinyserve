@@ -1,6 +1,8 @@
 """Count pre-existing D L2 copies of whole prompt pages in P -> D CPU staging.
 
-Run with the two fixed-arrival matrix roots and optionally --source <closed results.jsonl>.
+Run on the two fixed-arrival control roots with staged-prefix reuse disabled.
+For an on/off experiment use compare_v2_fixed_io.py --switch reuse_staged_prefix.
+Optionally pass --source <closed results.jsonl>.
 Counts are page occurrences, not distinct keys. The denominator includes partial
 last pages because they occupied staging slots. Only full pages qualify.
 
@@ -68,6 +70,8 @@ def replay(events):
             elif delta >= 0 or rid in active or claims.pop(rid, None) != -delta:
                 raise ValueError("Unbalanced staging claim")
         elif kind == "reserve_decision":
+            if e.get("staged_l2_pages", 0):
+                raise ValueError("Expected a control trace without staged prefix reuse")
             if rid in reservations or rid not in lookups:
                 raise ValueError("Duplicate or missing D lookup at grant")
             reservations.add(rid)

@@ -75,6 +75,12 @@ class StagedReplicasTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "chunk"):
             replay(events)
 
+    def test_rejects_reuse_instead_of_counting_it_as_wire_traffic(self):
+        events = trace()
+        events[7]["staged_l2_pages"] = 1
+        with self.assertRaisesRegex(ValueError, "control trace"):
+            replay(events)
+
     def test_direct_only_has_no_denominator(self):
         events = [dict(kind="request", rid="r", block_size=4, prompt_tokens=4),
                   event("cache_lookup", keys=["a"], matched_tokens=0),
