@@ -1,6 +1,7 @@
 import unittest
 
-from scripts.compare_v2_reuse import balanced, check_sequence, traffic
+from scripts.compare_v2_reuse import balanced, check_sequence, request_summary, traffic
+from scripts.v2_plans import optimization_plans
 
 
 class ReuseComparisonTests(unittest.TestCase):
@@ -56,6 +57,52 @@ class ReuseComparisonTests(unittest.TestCase):
         self.assertEqual(counts["total_copy_bytes"], 54)
         with self.assertRaises(ValueError):
             traffic([dict(reused, time=0), dict(evict, time=1, page=2)])
+
+    def test_two_readers_one_promotion_and_later_page_reassignment(self):
+        def read(rid, key, level):
+            return [
+                dict(kind="cache_ref", page=3, version=level, action="hit", rid=rid),
+                dict(kind="cache_lookup", keys=[key], levels=[level], l1_pages=int(level == 1),
+                     l2_pages=int(level == 2), rid=rid),
+                dict(kind="cache_ref", page=3, version=level, action="release", rid=rid),
+            ]
+        first = dict(kind="cache_move", direction="L2->L1", page=3, key="x", reason="demand",
+                     bytes=0, logical_bytes=12, copy_elided=True, elapsed_ms=0)
+        events = [first, *read("a", "x", 2), *read("b", "x", 1),
+                  dict(kind="cache_evict", level=1, page=3, key="x", reason="capacity"),
+                  dict(first, key="y", copy_elided=False, bytes=12), *read("c", "y", 2)]
+        grants = {}
+        counters = traffic([dict(e, role="D", time=i) for i, e in enumerate(events)], grants=grants)
+        self.assertEqual(counters["confirmed_elided_demand"], 1)
+        self.assertEqual([g["reused_l1"] + g["reused_l2"] for g in grants.values()], [1, 1, 0])
+        with self.assertRaisesRegex(ValueError, "differs from granted"):
+            traffic([dict(e, role="D", time=i) for i, e in enumerate([first, *read("a", "z", 1)])],
+                    grants={})
+
+    def test_tail_endpoints_and_exposure_count_distinct_observations(self):
+        def row(time, exposed):
+            return dict(grants={str(i): dict(ttft_ms=time if i == 56 else i + 1,
+                                              reused_l1=int(i in exposed), reused_l2=0) for i in range(57)})
+        report = request_summary({0: [row(90, [0, 55]), row(100, []), row(100, []), row(80, [0])]},
+                                 (1, 2), (0, 3))
+        self.assertEqual((report["paired_requests"], report["faster"]), (57, 1))
+        self.assertEqual((report["on_grants"], report["on_grants_using_reattached"]), (114, 3))
+        self.assertEqual(report["used_reattached_page"], 2)
+        self.assertEqual((report["p99_endpoints"], report["endpoints_using_reattached"]), (4, 1))
+
+    def test_demand_control_preserves_variants_and_alternates_arm_order(self):
+        designs = optimization_plans({}, {"settings": {"cpu_pages": 192}})
+        for suffix, seeds in [("01", [0, 1, 2]), ("23", [3, 4])]:
+            design = designs["demand" + suffix]
+            self.assertEqual(design["settings"]["prefetch_k"], 0)
+            order = designs["reuse" + suffix]["suites"][0]["variants"]
+            for i, seed in enumerate(seeds):
+                arms = design["suites"][2*i:2*i+2]
+                self.assertEqual([a["settings"]["reuse_evicted_pages"] for a in arms],
+                                 [seed % 2, 1 - seed % 2])
+                for a in arms:
+                    self.assertEqual(a["seeds"], [seed])
+                    self.assertEqual(a["variants"], order[i:] + order[:i])
 
     def test_only_strictly_ordered_matched_on_off_off_on_runs(self):
         states = [dict(seed=3, variant="B", plan_sha256="a" * 64,

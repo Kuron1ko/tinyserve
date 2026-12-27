@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from pd.agentic import digest, encode, token_digest
-from scripts.compare_v2_reuse import analyze as reuse_report
+from scripts.compare_v2_reuse import analyze as reuse_report, analyze_demand
 from scripts.compare_v2_trials import compare, main
 from scripts.run_v2_matrix import jobs, location, read
 
@@ -43,6 +43,27 @@ def make_matrix(root, suites, variant="C", devices="0,1", output=1, workload="da
             (p / filename).write_bytes(encode(obj))
         (p / "events.jsonl").write_bytes(b"\n".join(map(encode, trace)))
     return p
+
+
+def add_reuse_trace(path, job, i, token):
+    state = read(path / "run.json")
+    state.update(job, start_unix_ns=2*i, end_unix_ns=2*i+1)
+    (path / "run.json").write_bytes(encode(state))
+    summary = read(path / "results.summary.json")
+    summary["config"]["save_token_ids"] = True
+    (path / "results.summary.json").write_bytes(encode(summary))
+    row = dict(read(path / "results.jsonl"), depends_on=[])
+    (path / "results.jsonl").write_bytes(encode(row))
+    (path / "after_metrics.json").write_bytes(encode(dict(inflight_requests=0, workers={})))
+    extra = [dict(kind="cache_ref", action="hit", page=1, version=1, refs=1),
+             dict(kind="cache_lookup", keys=["x"], levels=[1], l1_pages=1, l2_pages=0),
+             dict(kind="cache_ref", action="release", page=1, version=1, refs=0),
+             dict(kind="reserve_decision", matched=256, page_bytes=16),
+             dict(kind="state", state="commit"),
+             dict(kind="token", index=0, token_id=token), dict(kind="token", index=1, token_id=2)]
+    with (path / "events.jsonl").open("ab") as f:
+        for event in extra:
+            f.write(b"\n" + encode(dict(event, role="D", rid="r")))
 
 
 class TrialTests(unittest.TestCase):
@@ -137,21 +158,7 @@ class TrialTests(unittest.TestCase):
             path = make_matrix(root, self.suites, service=settings, output=token, duration=2 - flag)
             matrix = dict(read(root / "matrix.json"), settings=settings)
             (root / "matrix.json").write_bytes(encode(matrix))
-            state = read(path / "run.json")
-            state.update(next(jobs(matrix)), start_unix_ns=2*i, end_unix_ns=2*i+1)
-            (path / "run.json").write_bytes(encode(state))
-            summary = read(path / "results.summary.json")
-            summary["config"]["save_token_ids"] = True
-            (path / "results.summary.json").write_bytes(encode(summary))
-            row = dict(read(path / "results.jsonl"), depends_on=[])
-            (path / "results.jsonl").write_bytes(encode(row))
-            (path / "after_metrics.json").write_bytes(encode(dict(inflight_requests=0, workers={})))
-            extra = [dict(kind="reserve_decision", matched=256, page_bytes=16),
-                     dict(kind="state", state="commit"),
-                     dict(kind="token", index=0, token_id=token), dict(kind="token", index=1, token_id=2)]
-            with (path / "events.jsonl").open("ab") as f:
-                for event in extra:
-                    f.write(b"\n" + encode(dict(event, role="D", rid="r")))
+            add_reuse_trace(path, next(jobs(matrix)), i, token)
         v = reuse_report([block], versions=["C"])["versions"]["C"]
         self.assertEqual(v["greedy_matches"], dict(requests_per_position=1, first=1, reverse=0,
                                                    off_repeat=0, on_repeat=1))
@@ -159,3 +166,35 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(v["metrics"]["itl_p50_ms"]["n"], 1)
         with self.assertRaisesRegex(ValueError, "chronological"):
             reuse_report([block[::-1]], versions=["C"])
+
+    def test_demand_alternating_controls_disallow_unexpected_prefetch(self):
+        roots = []
+        for seed, cards in enumerate(("0,1", "2,3")):
+            root = self.root / str(seed)
+            roots.append(root)
+            flags = (seed % 2, 1 - seed % 2)
+            names = [f"demand{seed}" + ("on" if f else "off") for f in flags]
+            make_matrix(root, [(name, seed, 0) for name in names], devices=cards)
+            matrix = read(root / "matrix.json")
+            matrix["settings"] = dict(prefetch_k=0)
+            for suite, flag in zip(matrix["suites"], flags):
+                suite["settings"]["reuse_evicted_pages"] = flag
+            (root / "matrix.json").write_bytes(encode(matrix))
+            for i, job in enumerate(jobs(matrix)):
+                path = location(root, job) / "attempt_001"
+                cfg = job["reset"]
+                (path / "reset.json").write_bytes(encode(dict(config=cfg, status="ok")))
+                items = (path / "events.jsonl").read_bytes().splitlines()
+                items[0] = encode(dict(kind="config", config=cfg))
+                (path / "events.jsonl").write_bytes(b"\n".join(items))
+                add_reuse_trace(path, job, i, 1)
+        report = analyze_demand(roots, versions=["C"])
+        self.assertEqual(report["cards"], [("0,1", [0]), ("2,3", [1])])
+        v = report["versions"]["C"]
+        self.assertEqual(v["greedy_matches"]["first"], 2)
+        self.assertEqual(v["request_summary"]["p99_endpoints"], 2)
+        self.assertEqual(v["metrics"]["itl_p50_ms"]["paired_pct"], 0)
+        with (path / "events.jsonl").open("ab") as f:
+            f.write(b"\n" + encode(dict(kind="cache_move", role="P", reason="prefetch")))
+        with self.assertRaisesRegex(ValueError, "Unexpected prefetch"):
+            analyze_demand(roots, versions=["C"])

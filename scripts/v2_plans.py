@@ -55,7 +55,21 @@ def optimization_plans(expansion, limited):
         plan["settings"].update(settings)
         return plan
 
+    def demand(port, seeds, order):
+        # Use the same variant rotation as the primary pressure group. Run
+        # the two arms back to back, reversing their order for odd seeds.
+        variants = order.split()
+        plan = history(port, seeds, order, async_history=0, retain_warm_pages=1, prefetch_k=0)
+        plan["suites"] = [
+            dict(name=f"demand{seed}{'on' if flag else 'off'}", rate=30, seeds=[seed],
+                 variants=variants[i:] + variants[:i], settings=dict(reuse_evicted_pages=flag))
+            for i, seed in enumerate(seeds) for flag in (seed % 2, 1 - seed % 2)
+        ]
+        return plan
+
     return {
+        "demand01": demand(8110, [0, 1, 2], "A B0 B C D"),
+        "demand23": demand(8111, [3, 4], "C D A B0 B"),
         "warm01": warm(8110, [0, 1, 2], "A B0 B C D"),
         "warm23": warm(8111, [3, 4], "C D A B0 B"),
         "inline01": history(8110, [0, 1, 2], "A B0 B C D", async_history=0),
