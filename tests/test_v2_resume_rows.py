@@ -18,10 +18,14 @@ class ResumeRowsTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def pair(self, seed=0, extra=None):
+    def pair(self, seed=0, extra=None, *, launch=False):
         paths = [self.root / f"s{seed}_{arm}" for arm in ("low", "high")]
         for i, path in enumerate(paths):
-            flags = dict(fused_rope=1, fused_rms=1, resume_kv_bytes=(128, 224)[i] << 20)
+            flags = dict(fused_rope=1, fused_rms=1)
+            if launch:
+                flags["kv_page_copy"] = ("triton", "triton_cached")[i]
+            else:
+                flags["resume_kv_bytes"] = (128, 224)[i] << 20
             cfg = dict(**flags, pending_kv_bytes=256 << 20, input_staging="prefill", block_size=256,
                        attention_backend="triton_split_decode", decode_execution="graph", overlap_schedule=1,
                        max_num_seqs=16, max_model_len=16384, max_batched_tokens=1024)
@@ -44,14 +48,21 @@ class ResumeRowsTests(unittest.TestCase):
         return paths
 
     def test_paired_export_single_fused_pass_and_first_divergence(self):
+        self.check_replay("--resume-kv", "resume_kv_bytes", ("128MiB", "224MiB"))
+
+    def test_page_launch_only_replays_generation(self):
+        self.check_replay("--page-launch", "kv_page_copy", ("triton", "triton_cached"))
+
+    def check_replay(self, flag, source, arms):
         shapes, tokens = self.root / "plan.json", self.root / "tokens.json"
+        launch = flag == "--page-launch"
+        first, second = (self.pair(i, launch=launch) for i in (0, 3))
         with patch("builtins.print"):
-            main(["--resume-kv", *map(str, self.pair()), "--also-pair", *map(str, self.pair(3)),
+            main([flag, *map(str, first), "--also-pair", *map(str, second),
                   "--export-plan", str(shapes), "--export-expected", str(tokens)])
         cases, expected = read(shapes), read(tokens)
-        self.assertEqual(mode(cases), "resume_kv_bytes")
-        self.assertEqual(set(cases), {f"resume_kv_bytes/C/s{s}/client-0/{mib}MiB"
-                                      for s in (0, 3) for mib in (128, 224)})
+        self.assertEqual(mode(cases), source)
+        self.assertEqual(set(cases), {f"{source}/C/s{s}/client-0/{arm}" for s in (0, 3) for arm in arms})
         self.assertEqual(list(expected.values()), [[1], [2], [1, 2], [1, 3]])
         self.assertFalse(any("expected" in c for c in cases.values()))
         runner, select = Mock(decode_graph_replays=0), Mock()
@@ -75,7 +86,8 @@ class ResumeRowsTests(unittest.TestCase):
         summary = summarize(result, expected)
         self.assertEqual(summary["unreproduced"], [])
         self.assertIsNone(summary["operator_mismatches"])
-        key = "resume_kv_bytes/C/s3/client-0/224MiB"
+        self.assertIn("KV page copies", summary["scope"])
+        key = f"{source}/C/s3/client-0/{arms[1]}"
         result["cases"][key]["fused"]["tokens"] = [1, 2]
         self.assertEqual(summarize(result, expected)["unreproduced"], [key])
         with self.assertRaisesRegex(ValueError, "first divergence"):
@@ -84,6 +96,19 @@ class ResumeRowsTests(unittest.TestCase):
         report.write_bytes(encode(result))
         with patch("builtins.print"), self.assertRaisesRegex(SystemExit, "recorded"):
             main(["--report", str(report), "--expected", str(tokens)])
+
+    def test_reject_page_launch_mixed_with_resume_or_changed_settings(self):
+        pair = self.pair(launch=True)
+        with self.assertRaisesRegex(ValueError, "kv_page_copy"):
+            collect([pair[::-1]], page_launch=True)
+        with self.assertRaisesRegex(ValueError, "resume_kv_bytes"):
+            collect([pair], resume_kv=True)
+        with self.assertRaisesRegex(ValueError, "service setting"):
+            collect([self.pair(1, {"prefetch_k": 9}, launch=True)], page_launch=True)
+        with self.assertRaisesRegex(ValueError, "fused_rms"):
+            collect([self.pair(2, {"fused_rms": 0}, launch=True)], page_launch=True)
+        with self.assertRaisesRegex(ValueError, "mixed"):
+            mode({**collect([pair], page_launch=True), **collect([self.pair(3)], resume_kv=True)})
 
     def test_reject_mixed_arms_wrong_threshold_and_hidden_service_changes(self):
         pair = self.pair()
