@@ -523,6 +523,84 @@ A 跳过历史主存搬运，开关不影响它的代码路径。其 TTFT P99 �
 
 差值为客户端间隔减 D 端间隔，反映相邻两次交付延迟的变化。V2.0 无追踪组的 359 对间隔中，本段差值平均 +6.78 ms，下一段平均 −5.35 ms。这与交付短暂积压后追平相符，无法单独归因给 IPC、HTTP 或客户端。两端排名重合也不代表因果份额。A 同样有交付波动，V2.0 在 D 端已经出现的持续生成回退仍是优先排查对象。
 
+## D 端重叠调度与多页搬运
+
+[实现 dba0b15](https://github.com/Kuron1ko/tinyserve/commit/dba0b15709858be2f0a0ff5ce26faaeeee4f0a43)提供两个独立开关。**当前建议保留串行默认值。追求吞吐和首 token 延迟时，优先试重叠调度。** 单独合并四页减少了任务提交，端到端收益不稳定。
+
+### 两个开关各自控制什么
+
+**重叠调度**（`--overlap-schedule 1`，默认 0）。参考 SGLang 的[重叠调度循环](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler.py)和 [FutureMap](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/overlap_utils.py)。[D 控制器](../pd/overlap.py)最多提前提交一批。当前批已经发射、CPU 尚未拿到采样结果时，控制器可以排好下一批。连续生成的行用 `-(前批行号+1)` 引用 GPU 上的 token，新加入的行使用已经确认的 token。执行线程在同一条 CUDA 流上解析引用并回放下一张图。锁页缓冲区异步接收结果，事件完成后控制器按批次顺序更新游标、发布整页并发出 token。这里重叠的是 CPU 调度与 GPU 执行，两批模型计算在同一条流上有序执行。
+
+- 仅 V2 D 端、CUDA Graph 和贪心采样进入重叠路径。含随机采样的批次串行执行。P 端不变。开启时不支持 `--profile-dir`。
+- 即将达到输出上限或上下文上限的行不再提前提交。需要扩页或已有被抢占请求待恢复时，先排空在途批次。收到 EOS、取消或超时会丢弃多出的结果，最后一个使用者完成后才允许回收页。
+- `decode_batch` 和 `decode_step` 用 `batch_id` 关联，独立实验重置时从 1 重新编号。`forward_inflight` 统计在途行数，同一请求可计两行。`runner_end` 是执行线程提交完毕的时间，GPU 完成还需等待事件。[间隔分析](../scripts/analyze_v2_intervals.py)只计入落在当前 ITL 内的可见时长。原串行 Nsight 分段和每 N 页轮询估算会拒绝重叠轨迹。
+
+**合并历史 KV 搬运任务**（`--history-batch-pages 4`，默认 1）。[D 端 RadixKV](../pd/v2_cache.py)在一次回收或一次前缀查找中，将同方向的实际搬运按最多四页交给[传输层](../pd/v2_storage.py)。不足四页也在本次调用结束前发出。一个任务共用一个完成事件，任务中的每页仍单独持有引用、验证、记账和回收。保留逐页 DMA、页布局、页选择、预取规则及 P→D 交接方式。原页免拷不算作搬运。控制线程直接提交及独立 FIFO 线程均支持。只在 D 端有历史缓存时生效。
+
+### 六组配对结果
+
+四张 RTX 4080 SUPER 按 0/1 和 2/3 分为两套 1P1D。使用 Qwen2.5-1.5B BF16，B0 分层缓存，P/D 页数 192/96，各端主存 192 页，页长 256，预取前 2 个请求，预热并复用主存缓冲。关闭原页复用及异步历史提交线程。使用 `triton_split_decode`、CUDA Graph、每包 32 条缓存事件。每轮回放同一份 FreeInference 固定合成历史，12 个根会话按 30 个/秒的泊松到达率发起，后继请求依赖前轮完成，共 57 个请求。**30 是根会话到达率参数**，不代表持续完成 30 个请求/秒。
+
+种子 0–2 在第一套卡，3–5 在第二套卡。每个种子用相同的到达计划跑三种配置，覆盖六种先后顺序。两个开关从未同时开启。18 轮共 1,026/1,026 个请求成功，逐条核对 83,322 个输出 token 和 1,026 次交接授权。各列为六轮中位数，括号中的变化为同种子配对变化率的中位数，不能直接用两列中位数相除。
+
+| 客户端指标 | 基线 | 只开重叠调度 | 只合并四页 |
+| --- | ---: | ---: | ---: |
+| 输出吞吐（token/s） | 194.94 | 210.54（+8.1%） | 193.63（−0.7%） |
+| TTFT 平均（ms） | 1,046.84 | 802.68（−23.0%） | 1,084.63（+2.5%） |
+| TTFT P99（ms） | 2,746.60 | 2,241.80（−17.7%） | 2,881.28（+5.2%） |
+| ITL P50（ms） | 9.29 | 8.12（−12.4%） | 9.27（+0.1%） |
+| ITL P99（ms） | 16.33 | 16.82（+1.5%） | 15.75（−1.6%） |
+| 首个到第二个 token 间隔 P99（ms） | 21.24 | 27.73（+29.8%） | 19.49（−7.0%） |
+| 其余 ITL P99（ms） | 15.80 | 13.55（−15.1%） | 15.18（−2.4%） |
+| TPOT P99（ms） | 10.69 | 10.08（−4.9%） | 10.78（+2.3%） |
+
+**重叠版的收益集中在持续生成。** 14,036 批中有 13,922 批提前提交，26,997 行用到前一批的 token。吞吐、TTFT P99 和去掉首段后的 ITL P99 六组都改善，首段间隔 P99 六组都变长，总体 ITL P99 只有三组改善。逐轮按 D 的 `decode_batch` 增加在途批次，每收齐一个批次的 `decode_step` 减一。D 发出首 token 时，342 个请求中有 276 个观测到两批在途。每个请求从第一次入选 `decode_batch` 到 D 发出第二个 token 的间隔，逐轮 P99 的中位数从 11.66 增至 19.47 ms。这与新请求等待前批执行的解释一致。这里没有单独测量 GPU 排队时长。
+
+**四页版减少提交后，预取搬运量升高。** 六轮合计，D 端实际历史搬运从 7,588 页、7,588 个任务变为 8,720 页、4,345 个任务。按轮配对，提交次数减少 45.3%，页数增加 13.9%。多搬的 1,132 页中有 1,042 页来自预取（2,891 → 3,933）。单个任务的完成事件位于最后一页之后，前面的页也要等到这个事件才能对外可见。当前数据无法单独区分这一等待与预取时机变化的影响。总 ITL P99 三组改善，TTFT P99 仅一组改善。任务合并没有减少每页 DMA 次数。
+
+### 正确性与适用范围
+
+- [确定性图回放](../scripts/check_v2_overlap.py)固定输入和批形，覆盖增删行、重排、补齐、跨页。7 步的 17 个输出 token、对应 logits 和 2,060 个有效 KV 位置逐字节一致。[多页检查](../scripts/check_v2_history_batch.py)交叉对比同步/异步和逐页/四页四种配置，每种核验 350 MiB，25 页写出再读回，任务从 50 次降至 20 次。
+- 动态回放使用固定合成历史，服务输出不写回下一轮输入。相对同种子基线，重叠版 333/342 条、四页版 334/342 条输出序列逐 token 相同。按 `client_id` 比较六次基线，3 个请求本身跨种子有差异，覆盖重叠版的 8/9 次差异和四页版的全部 8 次。剩余一次差异始于 P 端产生的首个 token。已核验服务端与客户端的交付一致性，动态批次的输出不能承诺逐位相同。
+- 主对照未触发抢占。另用 C 版扩页诊断的种子 0 开重叠，D 端 89 页、无 headroom 和扩容保留页，3/3 个请求完成，观察到一次抢占、恢复及继续生成。此轮只检查功能，不参与性能对照。
+
+### 分别复算重叠和搬运对照
+
+按下节准备冻结数据、SLO 和 `artifacts/plans/{limited,expansion}.json`，在已激活虚拟环境的 Linux 仓库根目录执行。请使用新的输出目录。若只用两张卡，将第二项校验的 GPU 改为 1，并将第二个服务也改为 0,1，在第一个退出后再启动。
+
+```bash
+set -eu
+o=artifacts/opt
+mkdir -p "$o/out"
+CUDA_VISIBLE_DEVICES=1 python -B scripts/check_v2_overlap.py \
+    --model models/Qwen2.5-1.5B --output "$o/check_overlap.json"
+CUDA_VISIBLE_DEVICES=3 python -B scripts/check_v2_history_batch.py \
+    --batch-pages 4 --output "$o/check_history.json"
+python scripts/v2_plans.py --optimization
+python scripts/v2_series.py --config artifacts/plans/dual01.json \
+    --devices 0,1 --root "$o/out/dual01" &
+pid01=$!
+python scripts/v2_series.py --config artifacts/plans/dual23.json \
+    --devices 2,3 --root "$o/out/dual23" &
+pid23=$!
+wait "$pid01"
+wait "$pid23"
+a="$o/out/dual01"
+b="$o/out/dual23"
+python scripts/audit_v2_runs.py "$a"
+python scripts/audit_v2_runs.py "$b"
+python scripts/compare_v2_trials.py "$a" --also-pair "$b" "$b" --versions B0 \
+    --suite 'b{seed}' --after-suite 'o{seed}' --allow-setting overlap_schedule \
+    --output "$o/dual_o.json"
+python scripts/compare_v2_trials.py "$a" --also-pair "$b" "$b" --versions B0 \
+    --suite 'b{seed}' --after-suite 'p{seed}' --allow-setting history_batch_pages \
+    --output "$o/dual_p.json"
+python scripts/analyze_v2_decode_tasks.py "$a" "$b" > "$o/dual-tasks.json"
+python scripts/analyze_v2_intervals.py "$a" "$b" --versions B0 --output "$o/dual-itl.json"
+```
+
+[实验计划生成器](../scripts/v2_plans.py)将三组分别命名为 `b`、`o`、`p` 加种子编号。[任务分析](../scripts/analyze_v2_decode_tasks.py)给出逐轮首段与后续 ITL、提前提交批数、未来 token 引用行数及历史页搬运任务大小。只统计 D 端 `bytes > 0` 的 `cache_move`。多页任务中按页分摊 `copy_submit_ms` 和 `worker_submit_ms`，逐页保留从提交到控制器观察完成的时长。后者有重叠，不能求和当成设备忙碌时间。
+
 ## 复算入口
 
 ### 从冻结数据重建

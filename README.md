@@ -182,6 +182,20 @@ python tests/smoke_v2_recovery.py --trace artifacts/lab/events.jsonl --output ar
 
 之后按[多轮回放手册](docs/AGENTIC_REPLAY.md)准备数据。使用 `--variant A` 只保留 GPU 历史，`B0` 启用分层历史，`B` 加入压力暂存，`C1` 加入五秒停顿保护，`C` 再加入子树抢占，`D` 再加入回访评分。省略该选项时仍为 V1。独立运行服务时省略 `--experiment-reset 1`，只在专用实验机开放本地重置入口。
 
+### 5.1 D 端两项可选实验
+
+沿用第 5 节的 B0 启动命令，三组都加上 `--decode-execution graph`，将原来的 `--attention-backend triton` 改为 `--attention-backend triton_split_decode`，再按下表选择一行参数。两项优化默认均关闭。
+
+| 运行方式 | 附加参数 | 变化 |
+| --- | --- | --- |
+| 基线 | `--overlap-schedule 0 --history-batch-pages 1` | 每步等采样返回，历史 KV 逐页提交 |
+| 只开重叠调度 | `--overlap-schedule 1 --history-batch-pages 1` | D 端用前一批的 GPU token 提前提交下一批，最多两批在途 |
+| 只合并搬运任务 | `--overlap-schedule 0 --history-batch-pages 4` | D 端把同一次回收或前缀查找中同方向的历史 KV 合成每任务至多 4 页，尾批立即提交 |
+
+重叠调度要求 CUDA Graph 且不能同时指定 `--profile-dir`，包含非贪心采样的批次自动串行。多页合并可以独立用于 eager 或 graph，也兼容 `--async-history 1`，每页的 DMA 和内存布局保持原样。A 组没有历史页搬运。
+
+在 `/metrics` 顶层确认两个开关。查看 `workers.D.overlap_lookahead_batches` 和 `workers.D.overlap_future_rows` 判断实际提前提交量。在 `workers.D.cache` 下对比 `kv_history_copy_tasks` 和 `kv_history_copy_pages` 判断合并效果。详见[六组配对实验与复算步骤](docs/V2_OPTIMIZATION.md#d-端重叠调度与多页搬运)。
+
 ## 6. 常见问题
 
 | 现象 | 检查方式 |
