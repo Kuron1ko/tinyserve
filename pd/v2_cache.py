@@ -18,7 +18,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from itertools import islice
 
-from .v2_storage import HostBudget, PageTransfers, Watermarks
+from .v2_storage import HostBudget, PageTransfers, SubmittedCopy, Watermarks
 
 
 @dataclass(eq=False)
@@ -280,8 +280,15 @@ class RadixKV:
 
     def _observe(self, req, session, now, keys):
         if session and not getattr(req, "_v2_observed", False):
-            self._sessions.setdefault(session, _Session()).observe(now, keys)
-            req._v2_observed = True
+            history = self._sessions.setdefault(session, _Session())
+            # A delayed or duplicate delivery cannot rewind the session or
+            # turn a retry into a zero-length visit. The generation also
+            # prevents an older completion from replacing a newer prefix.
+            if history.last is not None and now <= history.last:
+                req._v2_observed = (session, None)
+                return
+            history.observe(now, keys)
+            req._v2_observed = (session, history.intervals)
 
     def _score(self, node, now):
         fallback = self.epsilon + max(0., now - node.used)
@@ -400,7 +407,7 @@ class RadixKV:
                 host_ms = (self._clock() - alloc_start) * 1000
                 self._refresh(node.parent)
             copy_start = self._clock()
-            fence = self.transfers.copy(page, node.host, to_host=out)
+            fence = self.transfers.submit_history(page, node.host, to_host=out)
             submitted = self._clock()
         except Exception:
             # On a partial enqueue, ownership cannot be rolled back before
@@ -432,6 +439,7 @@ class RadixKV:
                       host_alloc_ms=host_ms, copy_submit_ms=(submitted - copy_start) * 1000,
                       # Includes controller scheduling and polling, not just DMA.
                       submit_to_observed_ms=(observed - submitted) * 1000,
+                      **(fence.durations() if isinstance(fence, SubmittedCopy) else {}),
                       elapsed_ms=(self._clock() - start) * 1000)
             if out and node in self._leaves[1]:
                 self._evict(node, 1, reason)
@@ -544,11 +552,12 @@ class RadixKV:
                 self._move(node, out=False, reason=reason)
             yield node, 2
 
-    def acquire(self, req, session="", now=None, limit=None, *, provisional=False):
+    def acquire(self, req, session="", now=None, limit=None, *, provisional=False, arrived_at=None):
         """Lock a continuous immutable prefix. None means poll and retry.
 
         Hidden references protect both the existing hit and the pending L2
         pages. Cancellation via free_request is valid even during this wait.
+        arrived_at dates session visits only. LRU always uses local access time.
         """
         if req.block_ids:
             raise ValueError("acquire requires an empty page table")
@@ -571,7 +580,7 @@ class RadixKV:
                     req._v2_lookup_keys = (self._root.key, req.token_ids[:end * self.block_size],
                                            lease.keys.copy())
             now = self._clock() if now is None else now
-            self._observe(req, session, now, lease.keys)
+            self._observe(req, session, now if arrived_at is None else arrived_at, lease.keys)
             for node, level in self._prefix(req, count, "demand"):
                 lease.waiting.append(node.gpu)
                 lease.levels.append(level)
@@ -740,7 +749,9 @@ class RadixKV:
                 req._v2_lease = _Lease(session=lease.session, keys=lease.keys[:keep_pages],
                                        published=count, scheduled=count)
             elif lease.session and not discard and lease.published:
-                self._sessions[lease.session].previous = tuple(lease.keys[:lease.published])
+                history = self._sessions[lease.session]
+                if getattr(req, "_v2_observed", None) == (lease.session, history.intervals):
+                    history.previous = tuple(lease.keys[:lease.published])
         for page in reversed(pages):
             self._pin(req, page, "release")
             node = self._owner[page]

@@ -6,8 +6,11 @@ completion, rather than submission, transfers ownership of a page.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import ceil, floor
+import threading
+import time
 from typing import Protocol
 
 import torch
@@ -99,10 +102,23 @@ class Done:
         return True
 
 
+class SubmittedCopy:
+    """The host task is only the first fence. Its result is the device fence."""
+    def __init__(self, future):
+        self.future = future
+
+    def query(self):
+        return self.future.done() and self.future.result()[0].query()
+
+    def durations(self):
+        _, queued, started, submitted = self.future.result()
+        return dict(dispatch_wait_ms=1000*(started-queued), worker_submit_ms=1000*(submitted-started))
+
+
 class PageTransfers:
     """Fence ownership after the last scatter/DMA on the caller's stream.
 
-    With the fused backend, one scratch page per stream replaces 2*layers
+    With the fused backend, one scratch page per thread and stream replaces 2*layers
     small host transfers. Import and eviction can run concurrently.
     """
 
@@ -123,19 +139,68 @@ class PageTransfers:
             raise ValueError("Page copier must address this CUDA pool")
         self.copier = copier
         self._scratch = {}
+        self._pool = None
+        self._failure = None
+
+    def start_dispatch(self):
+        if self._pool is not None:
+            raise RuntimeError("History dispatcher is already running")
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="history-copy")
+        try:
+            if self.stream is not None:
+                pool.submit(torch.cuda.set_device, self.caches[0].device).result()
+        except BaseException:
+            pool.shutdown(wait=True)
+            raise
+        self._pool = pool
+
+    def close_dispatch(self):
+        """Drain host submissions before device sync, teardown, or reset."""
+        if self._pool is None:
+            return
+        self._pool.shutdown(wait=True)
+        self._pool = None
+        if self.stream is not None:
+            self.stream.synchronize()
+        if self._failure is not None:
+            raise RuntimeError("Failed to submit a history transfer") from self._failure
+
+    def submit_history(self, page, host, *, to_host):
+        if self._pool is None:
+            return self.copy(page, host, to_host=to_host)
+        # A controller metadata slot and a GPU page stay leased for every
+        # outstanding move. Their counts bound this single FIFO.
+        ready = None
+        if to_host and self.stream is not None:
+            ready = torch.cuda.current_stream(self.caches[0].device).record_event()
+        queued = time.monotonic()
+
+        def launch():
+            try:
+                started = time.monotonic()
+                if ready is not None:
+                    self.stream.wait_event(ready)
+                event = self.copy(page, host, to_host=to_host, producer_ready=ready is not None)
+                return event, queued, started, time.monotonic()
+            except BaseException as exc:
+                self._failure = exc
+                raise
+
+        return SubmittedCopy(self._pool.submit(launch))
 
     def host_page(self):
         return torch.empty(self.shape, device="cpu", dtype=self.dtype, pin_memory=self.stream is not None)
 
     @torch.inference_mode()
-    def copy(self, page: int, host: torch.Tensor, *, to_host: bool, stream=None):
+    def copy(self, page: int, host: torch.Tensor, *, to_host: bool, stream=None, producer_ready=False):
         stream = self.stream if stream is None else stream
-        if to_host and stream is not None:
+        if to_host and stream is not None and not producer_ready:
             stream.wait_stream(torch.cuda.current_stream(self.caches[0].device))
         with torch.cuda.stream(stream):
             if self.copier is not None:
-                # Allocate on the consuming stream, which also serializes all reuse.
-                key = stream.cuda_stream
+                # A stream handle may be recycled across workers. Two callers
+                # can interleave gather/DMA pairs even on the very same stream.
+                key = threading.get_ident(), stream.cuda_stream
                 if key not in self._scratch:
                     self._scratch[key] = self.caches[0].new_empty(self.shape)
                 buffer = self._scratch[key]

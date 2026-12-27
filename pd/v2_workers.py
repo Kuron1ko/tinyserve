@@ -34,6 +34,8 @@ class CacheWorker:
             weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
             page_copier=getattr(self, "page_copier", None),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
+        if self.rank and c.async_history and c.variant != "A":
+            self.kv.transfers.start_dispatch()
         if c.history_warmup_pages:
             start = time.monotonic()
             pages = self.kv.warm_host(c.history_warmup_pages)
@@ -42,6 +44,7 @@ class CacheWorker:
     def reset(self, m):
         if self.jobs or self.waiting or (self.rank and (self.inflight or self.imports)):
             raise RuntimeError("An experiment reset raced with active work")
+        self.kv.transfers.close_dispatch()
         torch.cuda.synchronize(self.device)
         self.cfg = replace(self.cfg, **m["changes"])
         self.kv.retire_after_sync()
@@ -55,6 +58,12 @@ class CacheWorker:
         self.last_metrics = 0
         self.event("reset", generation=m["generation"])
 
+    def close(self):
+        try:
+            self.kv.transfers.close_dispatch()
+        finally:
+            super().close()
+
     def metrics(self, **fields):
         self.flush_cache_events()
         if time.monotonic() - self.last_metrics >= .25:
@@ -64,6 +73,14 @@ class CacheWorker:
     def elapsed(self, rid, start, operation):
         self.event("management", rid, operation=operation, elapsed_ms=1000*(time.monotonic()-start[0]),
                    cpu_ms=1000*(time.thread_time()-start[1]))
+
+    def acquire_history(self, req, message, *, provisional=False):
+        # PDRuntime fixes the deadline at submission. P forwards it unchanged
+        # to D, and request_timeout_s cannot change during an experiment reset.
+        arrival = (message["deadline"] - self.cfg.request_timeout_s
+                   if self.cfg.variant == "D" else None)
+        return self.kv.acquire(req, session=message["session"], arrived_at=arrival,
+                               provisional=provisional)
 
 
 class V2Prefill(CacheWorker, PrefillWorker):
@@ -145,7 +162,7 @@ class V2Prefill(CacheWorker, PrefillWorker):
             if recovery:
                 cached = self.kv.relock(req, req.prompt_len - 1)
             else:
-                hit = self.kv.acquire(req, session=m["session"])
+                hit = self.acquire_history(req, m)
                 if hit is None:
                     break
                 cached = sum(hit)
@@ -226,7 +243,7 @@ class V2Decode(CacheWorker, DecodeWorker):
             del job["guard_refusal"]
         start = time.monotonic(), time.thread_time()
         if job["hit"] is None:
-            hit = kv.acquire(req, session=job["session"], provisional=True)
+            hit = self.acquire_history(req, job, provisional=True)
             if hit is None:
                 return False
             job["hit"] = hit
