@@ -251,6 +251,15 @@ CUDA_VISIBLE_DEVICES=0 python scripts/check_v2_rope.py --rms \
 
 只改背压时保持 `--kv-page-copy triton`，只测搬运时保持默认的 128 MiB 恢复值。启用启动器复用后，两端的 `/metrics` 结果会包含 `launcher_hits`。
 
+### 5.6 V2 长查询的 Prefill 分页注意力
+
+在第 5 节 V2 服务命令中加入 `--prefill-tiles 1` 可试用 P 端的宽分块。默认值为 `0`，切换时重启服务。独立启动时只在 `p_server.py` 传参。实验矩阵使用顶层整数 `prefill_tiles`。
+
+- 选择 `triton` 或 `triton_split_decode` 后，BF16、每头 128 维、页长为 64 的倍数且批内最长新增查询至少 256 token 时，每个程序块处理 32 行查询。其他形状回退到原算子，D 的解码路径不变。
+- 已启用 `--input-staging prefill` 或 `both` 的服务会自动对齐输入包内的页表和长度数组，减少因指针对齐发生的首次编译。该修复与宽分块开关相互独立。
+
+[同版本开关、逐版结果和复算步骤](docs/V2_PREFILL_TILES.md)记录了 200 轮实验。修正后主组中开启宽分块让 V2.1 的 TTFT P99 降低 16.92%，V2.3 的 ITL P99 增加 5.02%。保留原默认值。
+
 ## 6. 常见问题
 
 | 现象 | 检查方式 |
