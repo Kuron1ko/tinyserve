@@ -2,7 +2,7 @@
 
 **建议保留 FIFO。** 在两次固定到达实验的 60 轮里，索引 34 阻塞索引 52 共出现 30 次。单纯允许下一条拿走现成的空闲页，无法解决这 30 次阻塞。要提前执行 52，还要为它启动回收并等待写回。提前解码有机会让 34 也更早恢复，同时会与已有的 Decode 请求争用计算资源。
 
-本次只读[暂存复用实验](V2_STAGED_PREFIX.md)的归档。没有更改调度器、重启服务或生成新跑分。编号是 `results.jsonl` 的零基 `index`，在 D 上的到达顺序由 KV 交接完成时刻决定。文中的“提升”指从 CPU 暂存队列获得 GPU 页，随后才开始上传和解码。
+首批离线研究只读[暂存复用实验](V2_STAGED_PREFIX.md)的归档。没有更改调度器、重启服务或生成新跑分。编号是 `results.jsonl` 的零基 `index`，在 D 上的到达顺序由 KV 交接完成时刻决定。文中的“提升”指从 CPU 暂存队列获得 GPU 页，随后才开始上传和解码。
 
 ## 为什么 30 个可用页还不够
 
@@ -69,7 +69,91 @@
 
 **决策**　现成空闲页可直接利用的机会少。34 → 52 需要重排回收和解码，且对写回耗时敏感。先不引入有限越过。若后续单独验证，应固定暂存复用开关，同时检查队首及后继 TTFT、原有活跃请求 TPOT、整轮 ITL P99 和写回字节数。
 
-## 复算
+## 用三批新回放复核
+
+[合并投影和历史回迁实验](V2_FIXED_KERNELS.md)仍按 FIFO 调度，三批都关闭暂存前缀复用。针对每批 V2.1、V2.2、V2.3 十轮，沿用前文两种采样方式，检查后继通过容量门槛时可立即回收的页。这里单列实际缺页数，不要求 34 和 52 的申请量与最初 30 次完全相同。
+
+| D 端实现 | 34 阻塞 52，V2.1 / V2.2 / V2.3 | 无需写回即可提前提升 52 | 最低缺口及次数 |
+|---|---:|---:|---|
+| 合并 QKV，逐页搬运 | 7 / 10 / 3 | 0/20 | 4 页 × 2，6 页 × 2，7 页 × 16 |
+| 再合并搬运任务 | 8 / 8 / 5 | 0/21 | 5 页 × 1，6 页 × 4，7 页 × 16 |
+| 再合并四页写入 | 4 / 5 / 1 | 0/10 | 6 页 × 1，7 页 × 3，8 页 × 6 |
+
+- 两个采样口径对这 51 次得出相同结论。加上最初 30 次，共 81 次，后继至少还缺 4～8 页，即 28～56 MiB。以上是观测到的稳定时刻，不能排除采样之间的短窗口。其他请求中只有 37 → 32 出现 3 次现成空闲页足够的机会，按监控快照均无法在原队首启动前完成，改用批次边界估算时其中一次来得及。
+- 以上各组用同一张到达表，不代表 81 个不同会话。回放中自然发生顺序变化，未实际运行越过策略。单独解除 FIFO 没有得到足够证据支持。
+
+### 缩短一条请求的等待，会把成本移到哪里
+
+表中为同卡 V2.3 减去 V2.2 的十轮**算术平均差值**，单位 ms。负数表示等待缩短。这里看完整平均值的贡献，和[版本对照](V2_FIXED_KERNELS.md)里的配对变化率中位数分别统计。D 等待预留从 `wait_reserve` 到 `reserved`，可能和 P 计算重叠。暂存等待从 `wait_promote` 到拿到 GPU 页。最后一列取其他请求暂存等待区间的并集，再和本请求等待预留区间求交，计算交集时长的版本差。该列已经包含在等待预留中。
+
+| 实现 | 索引 | TTFT | D 等待预留 | D 暂存等待 | 等预留期间与其他暂存等待重叠 |
+|---|---:|---:|---:|---:|---:|
+| 逐页 | 34 | −383.38 | −39.71 | −409.87 | −40.59 |
+| 逐页 | 52 | −396.08 | +408.52 | −759.73 | +363.34 |
+| 逐页 | 49 | +173.18 | +241.80 | −0.44 | +185.02 |
+| 四页任务 | 34 | −112.75 | −18.83 | −120.85 | −19.26 |
+| 四页任务 | 52 | −129.78 | +263.75 | −345.72 | +230.02 |
+| 四页任务 | 49 | +233.22 | +266.94 | 0.00 | +242.63 |
+| 四页合并写入 | 34 | −5.61 | +43.17 | −1.10 | +40.29 |
+| 四页合并写入 | 52 | +201.31 | +847.60 | −469.14 | +758.15 |
+| 四页合并写入 | 49 | +66.86 | +37.40 | +0.17 | +51.25 |
+
+逐页、四页任务两批中，34 和 52 合计对每轮 57 条请求的平均 TTFT 分别贡献 −13.67 和 −4.25 ms，占净降幅约 82% 和 90%。第三批里，52 的暂存等待仍减少 469 ms，但等预留多了 848 ms，整条请求反而慢了 201 ms。只看它在暂存队列里的停留时间会误判。
+
+[D 端准入](../pd/v2_workers.py)优先处理已有的待提升请求。队首无法提升时，当次准入会在处理新的预留申请前返回。索引 49 的额外预留等待有相当一部分与其他请求排队重叠。这里没有记录每次返回的具体原因，也没有固定同时活跃的请求，不能把全部差异归为前缀评分或队首阻塞。
+
+复算三批先按[三组固定到达复现流程](V2_FIXED_KERNELS.md#复算与再现)得到 `qkv`、`tasks`、`scatter` 下的 `versions.json` 和 `fifo.json`。沿用原运行目录，队首缺口使用该页提供的统计命令，等待阶段另用下列脚本。
+
+```bash
+python - "$qkv/versions.json" "$tasks/versions.json" "$scatter/versions.json" <<'PY'
+import sys
+from pathlib import Path
+from statistics import mean
+from scripts.analyze_v2 import read_rows
+from scripts.analyze_v2_prefetch import analyze
+from scripts.run_v2_matrix import read
+
+for report in map(Path, sys.argv[1:]):
+    rounds = read(report)['rounds']
+    print(report)
+    def phases(v, k):
+        p = Path(rounds[k]['root']) / k / "s0" / v / "attempt_001"
+        r = {x['request_id']: x for x in read_rows(p/'results.jsonl')}
+        by_client = {x['client_id']: x['index'] for x in r.values()}
+        events = iter(read_rows(p/'events.jsonl'))
+        assert next(events)['kind'] == 'config'
+        events = list(events)
+        rows = analyze(events, r)['requests']
+        state, end = {}, {}
+        for e in events:
+            if e.get('role') != 'D':
+                continue
+            if e['kind'] == 'state':
+                state.setdefault(e['rid'], {})[e['state']] = e['time']
+            if e['kind'] == 'occupancy' and e['reason'] == 'promotion':
+                end[e['rid']] = e['time']
+        at = {x['client_id']:x['phases_ms'] for x in rows}
+        for rid, rec in r.items():
+            t = state[rid]
+            # Integrate exactly once while the other staged queue is nonempty.
+            a,b = t['wait_reserve'],t['reserved']
+            left = a
+            overlap = 0
+            for x,y in sorted((state[j]['wait_promote'],end[j]) for j in end if j!=rid):
+                overlap += max(0,min(y,b)-max(left,x))
+                left = max(left,y)
+            at[rec['client_id']]['queue'] = 1000*overlap
+        return {by_client[x['client_id']]: x for x in rows}
+    pairs = [(phases('C', k), phases('D', k)) for k in rounds]
+    for n in (34,52,49):
+        changes = [d[n]['ttft_ms']-c[n]['ttft_ms'] for c,d in pairs]
+        print(n, round(mean(changes),2), sum(x<0 for x in changes),
+              *[round(mean(d[n]['phases_ms'][f]-c[n]['phases_ms'][f] for c,d in pairs),2)
+                for f in ['reserve_wait','promotion_wait','queue']])
+PY
+```
+
+## 首批复算
 
 复用[同版对照](V2_STAGED_PREFIX.md#配对回放和输出复验)已核验的目录和闭环来源。以下命令不加载模型，不访问服务。示例针对这张固定计划的请求编号，换数据后需重新选择请求。
 
