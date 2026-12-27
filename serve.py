@@ -1137,6 +1137,36 @@ class ModelRunner:
         # Place to store graphs
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self.decode_graph_replays = 0
+        self._decode_packet = None
+
+    def _stage_decode(self, ids, positions, slots, qsl, lengths, table):
+        """One asynchronous H2D submission at fixed graph addresses.
+
+        T == B for captured decode. Allocate a fresh pinned tensor from
+        PyTorch's event-aware caching allocator so a subsequent preparation
+        cannot overwrite an in-flight DMA (including graph warmups).
+        """
+        B, W = table.shape
+        S = self.cfg.max_num_seqs
+        if not (len(ids) == len(positions) == len(slots) == B <= S):
+            raise ValueError("Only single-token rows fit the decode graph packet")
+        split = 6 * S
+        base = split + 2 * (S + 1)
+        if self._decode_packet is None:
+            self._decode_packet = self.block_table.new_empty(base + S * W)
+            self._decode_rows = self._decode_packet[:split].view(torch.int64).view(3, S)
+        packet = self._decode_packet
+        host = torch.empty(base + B * W, dtype=torch.int32, device="cpu", pin_memory=packet.is_cuda)
+        data = host.numpy()
+        data[:split].view(np.int64).reshape(3, S)[:, :B] = (ids, positions, slots)
+        data[split:split+B+1] = qsl
+        cu = split + S + 1
+        data[cu] = 0
+        np.cumsum(lengths, out=data[cu+1:cu+1+B])
+        data[base:] = table.reshape(-1)
+        packet[:host.numel()].copy_(host, non_blocking=True)
+        return (self._decode_rows[2, :B], packet[split:split+B+1],
+                packet[cu:cu+B+1], packet[base:base+B*W].view(B, W))
 
     @torch.inference_mode()
     def allocate_kv_cache(self):
@@ -1288,22 +1318,23 @@ class ModelRunner:
 
         T, B = len(ids), len(seq_lens)
 
-        # persistent buffers: fixed addresses for CUDA graphs
-        self.input_ids[:T].copy_(torch.tensor(ids))
-        self.positions[:T].copy_(torch.tensor(pos))
-        self.slot_mapping[:T].copy_(torch.tensor(slots))
-        self.query_start_loc[: B + 1].copy_(torch.tensor(qsl))
-        self.cu_seqlens_k[: B + 1].copy_(torch.tensor([0] + np.cumsum(seq_lens).tolist()))
-        self.block_table[:B].copy_(torch.from_numpy(bt))
+        if for_graph:
+            inputs = self._stage_decode(ids, pos, slots, qsl, seq_lens, bt)
+        else:
+            self.input_ids[:T].copy_(torch.tensor(ids))
+            self.positions[:T].copy_(torch.tensor(pos))
+            self.slot_mapping[:T].copy_(torch.tensor(slots))
+            self.query_start_loc[: B + 1].copy_(torch.tensor(qsl))
+            self.cu_seqlens_k[: B + 1].copy_(torch.tensor([0] + np.cumsum(seq_lens).tolist()))
+            self.block_table[:B].copy_(torch.from_numpy(bt))
+            inputs = (self.slot_mapping[:T], self.query_start_loc[:B+1],
+                      self.cu_seqlens_k[:B+1], self.block_table[:B])
 
         # build the attn metadata
         max_seq = self.cfg.max_model_len if for_graph else max(seq_lens)
 
         meta = AttnMetadata(
-            self.slot_mapping[:T],
-            self.query_start_loc[: B + 1],
-            self.cu_seqlens_k[: B + 1],
-            self.block_table[:B],
+            *inputs,
             B,
             max(s.num_new for s in batch) if batch else 1,  # max_query_len
             max_seq,
@@ -1362,14 +1393,15 @@ class ModelRunner:
 
             # Warm-up on the same persistent buffers the graph will use.
             # Pays every lazy workspace alloc for this (T, B, max_seqlen).
-            self.model(self.input_ids[:T], self.positions[:T])
+            graph_ids, graph_pos = self._decode_rows[0, :T], self._decode_rows[1, :T]
+            self.model(graph_ids, graph_pos)
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool):
                 # Recording: kernels only. input_ids / positions / ATTN_META
                 # slices are captured by address. Next step we copy_ new
                 # tokens into that same storage and replay.
-                out = self.model(self.input_ids[:T], self.positions[:T])
+                out = self.model(graph_ids, graph_pos)
 
             # output is the captured output buffer, replay overwrites it in place
             self.graphs[bsz] = (g, out)

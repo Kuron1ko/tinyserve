@@ -14,6 +14,7 @@ class ChunkSamplingTests(unittest.TestCase):
         self.runner.cfg = SimpleNamespace(block_size=4, max_num_seqs=4, max_model_len=16)
         self.runner.graphs = {}
         self.runner.decode_graph_replays = 0
+        self.runner._decode_packet = None
         self.runner.max_blocks_per_seq = 4
         for name in ("input_ids", "positions", "slot_mapping", "query_start_loc", "cu_seqlens_k"):
             setattr(self.runner, name, torch.zeros(16, dtype=torch.long))

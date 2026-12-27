@@ -9,6 +9,31 @@ from pd.config import PDConfig
 
 
 class GraphModeTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @torch.inference_mode()
+    def test_graph_packet_offsets_and_async_reuse(self):
+        import numpy as np
+        from serve import ModelRunner
+        runner = object.__new__(ModelRunner)
+        runner.cfg = SimpleNamespace(max_num_seqs=5)
+        runner.block_table = torch.zeros((5, 3), dtype=torch.int32, device="cuda")
+        runner._decode_packet = None
+        saved = []
+        for i in range(40):
+            n = 1 + i % 5
+            ids = [42+i] * n
+            pos = list(range(i, i+n))
+            slots = [2**33 + i] * n
+            qsl = list(range(n+1))
+            lengths = [j+1 for j in pos]
+            table = np.arange(n*3, dtype=np.int32).reshape(n, 3) + i
+            views = runner._stage_decode(ids, pos, slots, qsl, lengths, table)
+            observed = (runner._decode_rows[0, :n], runner._decode_rows[1, :n], *views)
+            expected = (ids, pos, slots, qsl, [0, *np.cumsum(lengths)], table.tolist())
+            saved.append(([x.clone() for x in observed], expected))
+        for row, expected in saved:
+            self.assertEqual(tuple(x.tolist() for x in row), expected)
+
     def test_opt_in_and_reference_rejection(self):
         self.assertEqual(PDConfig(model="unused").decode_execution, "eager")
         with self.assertRaisesRegex(ValueError, "graph-compatible"):
