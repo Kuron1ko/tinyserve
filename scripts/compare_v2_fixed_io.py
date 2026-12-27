@@ -145,7 +145,7 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     if switch not in FIXED_SWITCHES:
         raise ValueError("Unexpected implementation switch")
     # Controls recorded before these options existed used their disabled paths.
-    for name in ("prefill_history_progress", "decode_tiles", "reuse_staged_prefix"):
+    for name in ("prefill_history_progress", "decode_tiles", "decode_qkv", "reuse_staged_prefix"):
         cfg.setdefault(name, 0)
     for name in FIXED_SWITCHES:
         flag = cfg.get(name, 0)

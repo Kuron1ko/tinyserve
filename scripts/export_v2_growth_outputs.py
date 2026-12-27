@@ -23,8 +23,8 @@ from scripts.run_v2_matrix import next_attempt, read
 from scripts.v2_fixed_growth import report
 
 
-def collect(roots, frozen, *, decode_tiles=False):
-    audit = report(roots, frozen, decode_tiles=decode_tiles)
+def collect(roots, frozen, *, decode_tiles=False, decode_qkv=False):
+    audit = report(roots, frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
     groups = audit["groups"]
     cases = {}
     for root in roots:
@@ -40,6 +40,8 @@ def collect(roots, frozen, *, decode_tiles=False):
                 for arm in ARMS:
                     if pair[arm]["decode_tiles"] != int(decode_tiles):
                         raise ValueError("Unexpected decode_tiles setting")
+                    if pair[arm]["decode_qkv"] != int(decode_qkv):
+                        raise ValueError("Unexpected decode_qkv setting")
                     cases[f"{label}/{i}/{arm}"] = pair[arm]
     total = groups["all"]
     if len(cases) != 2 * (total["totals"]["B"]["requests"] - total["greedy_matches"]):
@@ -60,9 +62,10 @@ def main(argv=None):
     p.add_argument("roots", nargs=2, type=Path)
     p.add_argument("--frozen", type=Path, default=Path("artifacts/v2_remote/frozen"))
     p.add_argument("--decode-tiles", action="store_true")
+    p.add_argument("--decode-qkv", action="store_true")
     p.add_argument("--output", "--export-plan", type=Path, required=True)
     args = p.parse_args(argv)
-    plan = collect(args.roots, args.frozen, decode_tiles=args.decode_tiles)
+    plan = collect(args.roots, args.frozen, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv)
     save(args.output, plan)
     print("pairs", len(plan["cases"]) // 2, "shapes", len(plan["cases"]))
 

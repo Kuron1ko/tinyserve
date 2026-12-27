@@ -23,6 +23,14 @@ class FixedGrowthTests(unittest.TestCase):
             for matrix, flag in ((old, 1), (new, 0)):
                 with self.assertRaisesRegex(ValueError, "decode_tiles"):
                     check_launch_settings(matrix, dict(decode_tiles=flag))
+            graph = dict(base, decode_execution="graph", fused_rope=1)
+            for tiles in (False, True):
+                off = design(graph, cohorts, suffix, decode_tiles=tiles)
+                on = design(graph, cohorts, suffix, decode_tiles=tiles, decode_qkv=True)
+                self.assertEqual(on, dict(off, decode_qkv=1))
+                self.assertEqual(list(jobs(on)), list(jobs(off)))
+                with self.assertRaisesRegex(ValueError, "decode_qkv"):
+                    check_launch_settings(on, off)
 
     def test_balanced_orders_and_unchanged_limits(self):
         cohorts = [dict(name=str(i), first_turn_only=True, settings={"gpu_pages_d": 20+i})

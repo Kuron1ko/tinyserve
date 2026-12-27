@@ -72,8 +72,8 @@ def paired(rounds, keep, clocks=("client", "d")):
     return result
 
 
-def build(roots, frozen, decode_tiles=False):
-    audit = report(roots, frozen, decode_tiles=decode_tiles)
+def build(roots, frozen, decode_tiles=False, decode_qkv=False):
+    audit = report(roots, frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
     rounds = defaultdict(lambda: defaultdict(list))
     victims = defaultdict(lambda: defaultdict(Counter))
     for root in roots:
@@ -104,7 +104,7 @@ def build(roots, frozen, decode_tiles=False):
                                       ("client", "d", "schedule", "queue", "runner", "post")})
         table[v] = dict(gaps=sum(map(len, runs)), tail_gaps=len(tail), held_gaps=len(held),
                         held_tail_gaps=sum(x["held"] for x in tail), held_by_group=by_group)
-    return dict(decode_tiles=int(decode_tiles), note=__doc__, metrics=metrics, cards=cards, versions=table)
+    return dict(decode_tiles=int(decode_tiles), decode_qkv=int(decode_qkv), note=__doc__, metrics=metrics, cards=cards, versions=table)
 
 
 if __name__ == "__main__":
@@ -112,8 +112,9 @@ if __name__ == "__main__":
     parser.add_argument("roots", nargs=2, type=Path)
     parser.add_argument("--frozen", type=Path, default=Path("artifacts/frozen"))
     parser.add_argument("--decode-tiles", action="store_true")
+    parser.add_argument("--decode-qkv", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    result = build(args.roots, args.frozen, args.decode_tiles)
+    result = build(args.roots, args.frozen, args.decode_tiles, args.decode_qkv)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")

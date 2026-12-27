@@ -47,6 +47,23 @@ class FixedPlansTests(unittest.TestCase):
             plans(active, str(self.source), flag)
 
     @patch("builtins.print")
+    def test_qkv_launch_composes_with_tiles_and_io(self, _):
+        source = self.source.as_posix()
+        flag = "prefill_history_progress"
+        base = plans(self.design, source, flag)
+        qkv = plans(self.design, source, flag, decode_qkv=True)
+        main(self.args + ["--io-switch", flag, "--decode-tiles", "--decode-qkv"])
+        for key, control in base.items():
+            self.assertEqual(qkv[key], dict(control, decode_qkv=1))
+            both = read(self.out / key)
+            self.assertEqual(both, dict(control, decode_tiles=1, decode_qkv=1))
+            self.assertEqual(list(jobs(both)), list(jobs(control)))
+        for change in (dict(decode_qkv=1), dict(fused_rope=0), dict(decode_execution="eager"),
+                       dict(attention_backend="triton"), dict(settings=dict(decode_qkv=0))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "decode_qkv"):
+                plans(dict(self.design, **change), source, flag, decode_qkv=True)
+
+    @patch("builtins.print")
     def test_decode_kernel_isolated_on_a_progress_matrix(self, _):
         flag = "prefill_history_progress"
         original = plans(self.design, self.source.as_posix(), flag)

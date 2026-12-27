@@ -66,6 +66,18 @@ class DecodeSampleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 samples.export(self.roots, picks)
 
+    def test_qkv_export_checks_source_config_and_preserves_tiles(self):
+        matrix = self.roots[-1] / "matrix.json"
+        samples.save(matrix, dict(samples.read(matrix), decode_qkv=1, decode_tiles=1))
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            samples.export(self.roots, self.picks[-1:], "decode_qkv")
+        samples.save(self.last / "reset.json", dict(config=dict(self.cfg, variant="D", decode_tiles=1, decode_qkv=1)))
+        plan = samples.export(self.roots, self.picks[-1:], "decode_qkv")
+        self.assertEqual(plan["switch"], "decode_qkv")
+        self.assertEqual(samples.decode_mode(plan["cases"]["fixed07/D/index5"]), (1, 1))
+        with self.assertRaisesRegex(ValueError, "Mixed"):
+            samples.export(self.roots, self.picks, "decode_qkv")
+
     def test_reject_stale_digest_duplicate_or_incomplete_row(self):
         row = dict(self.client, index=5)
         for rows in ([dict(row, output_sha256="a"*64)], [row, row], [dict(row, requested_output_tokens=4)]):
@@ -93,7 +105,7 @@ class DecodeSampleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             samples.check_plan(dict(plan, kind="paired"))
         case = plan["cases"]["fixed07/D/index5"]
-        for change in (dict(decode_tiles=1), dict(decode_tiles=True), dict(substituted_d_pages=1),
+        for change in (dict(decode_tiles=1), dict(decode_tiles=True), dict(decode_qkv=False), dict(substituted_d_pages=1),
                        dict(decode=case["decode"][:1])):
             with patch.dict(case, change), self.assertRaises(ValueError):
                 samples.check_plan(plan)

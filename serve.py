@@ -71,6 +71,7 @@ class Config:
     fused_rms: bool = False
     prefill_tiles: bool = False
     decode_tiles: bool = False
+    decode_qkv: bool = False
 
 
     def __post_init__(self):
@@ -92,6 +93,10 @@ class Config:
             self.block_size = 256 if self.attention_backend != "torch" else 16
         if self.decode_tiles and (self.attention_backend != "triton_split_decode" or self.block_size % 64):
             raise ValueError("decode_tiles requires triton_split_decode with pages aligned to 64 tokens")
+
+        if self.decode_qkv and (not self.fused_rope or not self.use_cuda_graphs or
+                                self.attention_backend != "triton_split_decode" or self.dtype != torch.bfloat16):
+            raise ValueError("decode_qkv requires BF16, fused_rope and triton_split_decode CUDA graphs")
 
         if self.attention_backend == "flash_attn" and self.block_size % 256:
             raise ValueError("FlashAttention requires a page size divisible by 256")
@@ -758,6 +763,7 @@ class AttnMetadata:
     seq_lens_cpu: list[int] # [B]
     prefill_tiles: bool = False
     decode_tiles: bool = False
+    decode_qkv: bool = False
 
 def torch_ref_attention(
         q,         # [T ]
@@ -906,17 +912,40 @@ class Attention(nn.Module):
         self.layer_idx = layer_idx
         self.kv_cache: torch.Tensor | None = None  # [2, num_blocks, block_size, Hkv, D]
 
+    @torch.no_grad()
+    def pack_decode_qkv(self):
+        """Pack once after loading and before profiling or graph capture.
+
+        Both paths use the same storage. Keep the original state_dict names
+        and row-contiguous per-projection views for eager and larger graphs.
+        """
+        if hasattr(self, "_qkv_weight"):
+            return
+        projections = (self.q_proj, self.k_proj, self.v_proj)
+        if self.qk_norm or any(p.bias is None for p in projections):
+            raise ValueError("Packed QKV expects Qwen2 projections with bias and no QK norm")
+        self._qkv_widths = tuple(p.out_features for p in projections)
+        for name in ("weight", "bias"):
+            packed = torch.cat([getattr(p, name) for p in projections], dim=0)
+            self.register_buffer("_qkv_" + name, packed, persistent=False)
+            for p, view in zip(projections, packed.split(self._qkv_widths, dim=0)):
+                setattr(p, name, nn.Parameter(view, requires_grad=False))
+
     def forward(self, x, cos, sin):
         T = x.shape[0] # x is passed in as packed
-
-        q = self.q_proj(x).view(T, self.H, self.D)
-        k = self.k_proj(x).view(T, self.Hkv, self.D)
-        v = self.v_proj(x).view(T, self.Hkv, self.D)
+        meta = ATTN_META
+        packed = meta is not None and meta.decode_qkv
+        if packed:
+            q, k, v = F.linear(x, self._qkv_weight, self._qkv_bias).split(self._qkv_widths, dim=-1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = q.view(T, self.H, self.D)
+        k = k.view(T, self.Hkv, self.D)
+        v = v.view(T, self.Hkv, self.D)
 
         if self.qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
 
-        meta = ATTN_META # read from global
         if not self.fused_rope or meta is None:
             q, k = rotary(q, cos, sin), rotary(k, cos, sin)
 
@@ -933,7 +962,10 @@ class Attention(nn.Module):
         # are left as-is.
         k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
         n = meta.slot_mapping.shape[0]
-        if self.fused_rope:
+        if packed:
+            from pd.rope import rotate_packed_and_store
+            q = rotate_packed_and_store(q, k, v, cos, sin, meta.slot_mapping, self.kv_cache)
+        elif self.fused_rope:
             from pd.rope import rotate_and_store
             rotate_and_store(q, k, v, cos, sin, meta.slot_mapping, self.kv_cache)
         else:
@@ -1139,6 +1171,12 @@ class ModelRunner:
         if cfg.fused_rope:
             for layer in self.model.layers:
                 layer.self_attn.fused_rope = True
+
+        if cfg.decode_qkv:
+            if self.model.cfg.model_type != "qwen2":
+                raise ValueError("decode_qkv currently supports Qwen2 only")
+            for layer in self.model.layers:
+                layer.self_attn.pack_decode_qkv()
 
         if cfg.fused_rms:
             # Only the dense residual stream. Q/K per-head norms are 3-D.
@@ -1448,12 +1486,18 @@ class ModelRunner:
 
         # Largest first, the first capture allocates the worst case scenario pool
         # and smaller graphs attach to that pool instead of growing it
+        if self.cfg.decode_qkv and not all(hasattr(layer.self_attn, "_qkv_weight")
+                                           for layer in self.model.layers):
+            raise ValueError("Enable decode_qkv at model load before capturing any graphs")
         for bsz in reversed(self.graph_sizes()):
 
             # No real requests, pad_to=bsz dummy decode rows (q_len=1, slot 0).
             # T = B = bsz is now a compile-time constant for this graph.
             # for_graph=True bakes max_seq_len = max_model_len into metadata.
             T, meta, _ = self._prepare([], pad_to=bsz, for_graph=True)
+            # Larger GEMMs can change accumulation order. Only capture the
+            # small, independently verified shapes on the packed path.
+            meta.decode_qkv = self.cfg.decode_qkv and bsz in (2, 4)
             ATTN_META = meta
 
             # Warm-up on the same persistent buffers the graph will use.

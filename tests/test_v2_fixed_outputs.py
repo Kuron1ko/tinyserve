@@ -1,13 +1,32 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from pd.agentic import encode, token_digest
-from scripts.check_v2_fixed_outputs import MODE, check_plan, mismatches, verify
+from scripts.check_v2_fixed_outputs import MODE, capture_modes, check_plan, mismatches, verify
 
 
 class FixedOutputTests(unittest.TestCase):
+    def test_qkv_switch_keeps_tiles_and_capture_storage(self):
+        runner = SimpleNamespace(cfg=SimpleNamespace(decode_qkv=True, decode_tiles=False))
+        def capture():
+            runner.graphs[2] = (runner.cfg.decode_tiles, runner.cfg.decode_qkv)
+
+        runner.capture_cuda_graphs = capture
+        cases = {f"row/{k}": dict(turns=[dict(digest="input")], decode=[[]],
+                                  expected_sha256=k, decode_qkv=i, decode_tiles=1)
+                 for i, k in enumerate(("off", "on"))}
+        plan = dict(mode=MODE, switch="decode_qkv", cases=cases)
+        check_plan(plan)
+        graphs = capture_modes(runner, cases)
+        self.assertEqual(graphs, {(1, 0): {2: (True, False)}, (1, 1): {2: (True, True)}})
+        self.assertFalse(runner.cfg.decode_qkv or runner.cfg.decode_tiles)
+        for change in (dict(decode_tiles=0), dict(decode_qkv=True), dict(decode_qkv=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_plan(dict(plan, cases={**cases, "row/on": dict(cases["row/on"], **change)}))
+
     def test_export_through_first_divergence(self):
         with TemporaryDirectory() as tmp:
             sides = [Path(tmp) / arm for arm in ("off", "on")]

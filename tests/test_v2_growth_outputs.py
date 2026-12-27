@@ -43,7 +43,9 @@ class GrowthOutputTests(unittest.TestCase):
     def test_version_order_and_private_export(self):
         with patch("scripts.export_v2_growth_outputs.report", return_value=self.audit) as report:
             plan = collect([self.root], self.root, decode_tiles=True)
-            report.assert_called_once_with([self.root], self.root, decode_tiles=True)
+            report.assert_called_once_with([self.root], self.root, decode_tiles=True, decode_qkv=False)
+            with self.assertRaisesRegex(ValueError, "decode_qkv"):
+                collect([self.root], self.root, decode_tiles=True, decode_qkv=True)
         self.assertEqual(plan["switch"], "growth_preemption")
         self.assertNotIn(plan["switch"], FIXED_SWITCHES)
         for arm, token in (("off", 10), ("on", 11)):

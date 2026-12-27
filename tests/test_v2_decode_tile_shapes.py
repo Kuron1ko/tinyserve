@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from pd.agentic import token_digest
-from scripts.check_v2_decode_tile_shapes import _Dispatch, compare, verify
+from scripts.check_v2_decode_tile_shapes import _Dispatch, compare, cross_mode, verify
 from scripts.check_v2_fixed_outputs import MODE
 
 
@@ -39,10 +39,10 @@ class DecodeTileShapesTest(unittest.TestCase):
             wrapped[8, 12]("q", **options)
         self.assertEqual(launch.call_count, 2)
 
-    def check_case(self, original=0, replays=2, **changes):
+    def check_case(self, original=0, replays=2, switch="decode_tiles", **changes):
         runner = SimpleNamespace(decode_graph_replays=500, cfg=SimpleNamespace(decode_tiles=False))
         graphs = [{1: "base"}, {1: "tiles"}]
-        case = dict(decode=[1, 2], expected_sha256=token_digest([1, 2, 3]), decode_tiles=original)
+        case = dict(decode=[1, 2], expected_sha256=token_digest([1, 2, 3]), **{switch: original})
         common = dict(tokens=[1, 2, 3], p_kv="p", d_kv="d", logits="scores")
         calls = []
 
@@ -57,7 +57,14 @@ class DecodeTileShapesTest(unittest.TestCase):
             return common if len(calls) == 1 else dict(common, **changes)
 
         with patch("scripts.check_v2_decode_tile_shapes.rows.replay", replay):
-            return compare(runner, graphs, {}, case)
+            return compare(runner, graphs, {}, case, switch)
+
+    def test_qkv_uses_recorded_variant_and_stable_tiles(self):
+        cases = {"a": dict(decode_tiles=1), "b": dict(decode_tiles=1, decode_qkv=1)}
+        self.assertEqual(cross_mode(cases, "decode_qkv"), dict(decode_qkv=True, decode_tiles=True))
+        with self.assertRaisesRegex(ValueError, "Mixed decode_qkv"):
+            cross_mode(cases, "decode_tiles")
+        self.assertEqual(self.check_case(1, switch="decode_qkv", tokens=[1, 2, 4]), (["tokens"], False))
 
     def test_hidden_hash_difference_with_unchanged_argmax(self):
         self.assertEqual(self.check_case(), ([], True))

@@ -77,6 +77,9 @@ def matrix_fused_kernels(config):
         raise ValueError("prefill_tiles requires Triton paged attention")
     if flags["decode_tiles"] and config.get("attention_backend") != "triton_split_decode":
         raise ValueError("decode_tiles requires triton_split_decode")
+    if flags["decode_qkv"] and (config.get("decode_execution") != "graph" or
+                                config.get("attention_backend") != "triton_split_decode" or not flags["fused_rope"]):
+        raise ValueError("decode_qkv requires graph decode, triton_split_decode and fused_rope")
     return flags
 
 

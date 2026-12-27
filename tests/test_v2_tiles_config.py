@@ -13,6 +13,30 @@ from scripts.v2_plans import optimization_plans, plans
 class PrefillTileOptions(unittest.TestCase):
     @patch("pd.worker.Engine")
     @patch("pd_server.torch.cuda.device_count", return_value=2)
+    def test_qkv_d_only_with_or_without_tiles(self, count, engine):
+        parser = build_parser()
+        base = ["--model", "q", "--variant", "B0", "--attention-backend", "triton_split_decode",
+                "--decode-execution", "graph", "--fused-rope", "1"]
+        self.assertEqual(parser.parse_args(base).decode_qkv, 0)
+        for tiles in ("0", "1"):
+            args = parser.parse_args(base + ["--decode-qkv", "1", "--decode-tiles", tiles])
+            cfg = config_from_args(parser, args)
+            for role in ("P", "D"):
+                make_engine(cfg, role)
+                actual = engine.call_args.args[0]
+                self.assertIs(actual.decode_qkv, role == "D")
+                self.assertIs(actual.decode_tiles, role == "D" and tiles == "1")
+        cfg = dict(variant="B0", attention_backend="triton_split_decode", fused_rope=1,
+                   decode_execution="graph", decode_qkv=1)
+        for change in (dict(decode_qkv=True), dict(decode_qkv=2), dict(fused_rope=0),
+                       dict(decode_execution="eager"), dict(attention_backend="triton")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "decode_qkv"):
+                PDConfig("q", **dict(cfg, **change))
+        with self.assertRaises(ValueError):
+            PDConfig("q", **dict(cfg, variant="V1"))
+
+    @patch("pd.worker.Engine")
+    @patch("pd_server.torch.cuda.device_count", return_value=2)
     def test_split_decode_only(self, count, engine):
         parser = build_parser()
         base = ["--model", "q", "--variant", "B0", "--attention-backend", "triton_split_decode"]

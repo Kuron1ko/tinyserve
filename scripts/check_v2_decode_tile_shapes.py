@@ -1,4 +1,4 @@
-"""Cross-check both split Decode kernels at each recorded disagreement shape.
+"""Cross-check split Decode tiles or QKV fusion at each disagreement shape.
 
 python scripts/check_v2_decode_tile_shapes.py --plan shapes.json --output cross.json
 
@@ -21,6 +21,7 @@ from scripts import check_v2_trace_rows as rows
 from scripts.check_v2_fixed_outputs import check_plan
 from scripts.prepare_v2_rope_rows import save
 from scripts.run_v2_matrix import read
+from scripts.v2_fixed_plans import DECODE_SWITCHES
 
 
 class _Dispatch:
@@ -46,15 +47,26 @@ class _Dispatch:
         return checked
 
 
-def capture(runner):
+def cross_mode(cases, switch):
+    """Hold the other graph specialization constant in both arms."""
+    if switch not in DECODE_SWITCHES:
+        raise ValueError("Unsupported Decode graph switch")
+    other, = (k for k in DECODE_SWITCHES if k != switch)
+    modes = {c.get(other, 0) for c in cases.values()}
+    if len(modes) != 1:
+        raise ValueError(f"Mixed {other} settings for {switch} comparison")
+    return {other: bool(modes.pop()), switch: True}
+
+
+def capture(runner, switch="decode_tiles"):
     import torch
     import paged_attention as pa
 
     graphs = {}
     for flag in (0, 1):
-        runner.cfg.decode_tiles = bool(flag)
+        setattr(runner.cfg, switch, bool(flag))
         runner.graphs = {}
-        probe = _Dispatch(pa._paged_decode, bool(flag), torch.cuda.is_current_stream_capturing)
+        probe = _Dispatch(pa._paged_decode, runner.cfg.decode_tiles, torch.cuda.is_current_stream_capturing)
         with patch.object(pa, "_paged_decode", probe):
             runner.capture_cuda_graphs()
         if not runner.graphs or probe.calls != {b: len(runner.model.layers) for b in runner.graphs}:
@@ -63,10 +75,11 @@ def capture(runner):
     # Graphs retain their capture-time choices. Eager P uses the same path
     # in both arms, including final chunks consisting of just one token.
     runner.cfg.decode_tiles = False
+    runner.cfg.decode_qkv = False
     return graphs
 
 
-def compare(runner, graphs, inputs, case):
+def compare(runner, graphs, inputs, case, switch="decode_tiles"):
     results = []
     for flag in (0, 1):
         runner.graphs = graphs[flag]
@@ -78,14 +91,15 @@ def compare(runner, graphs, inputs, case):
             raise RuntimeError("Incomplete graph replay or missing target hashes")
         results.append(result)
     diff = [k for k in ("tokens", "logits", "p_kv", "d_kv") if results[0][k] != results[1][k]]
-    original = results[case.get("decode_tiles", 0)]
+    original = results[case.get(switch, 0)]
     return diff, token_digest(original["tokens"]) == case["expected_sha256"]
 
 
 def verify(plan, model, workload):
     check_plan(plan)
+    switch = "decode_qkv" if plan["switch"] == "decode_qkv" else "decode_tiles"
     cases = {name: case for name, case in plan["cases"].items() if case["decode"]}
-    report = dict(switch=plan["switch"], plan_sha256=plan["plan_sha256"],
+    report = dict(switch=plan["switch"], compared=switch, plan_sha256=plan["plan_sha256"],
                   shapes=len(plan["cases"]), without_decode=len(plan["cases"])-len(cases),
                   decode_shapes=len(cases), steps_per_kernel=sum(len(c["decode"]) for c in cases.values()),
                   substituted_d_pages=sum(c.get("substituted_d_pages", 0) for c in cases.values()),
@@ -105,13 +119,14 @@ def verify(plan, model, workload):
     torch.set_num_threads(1)
     with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
         runner = ModelRunner(Config(model=str(model), attention_backend="triton_split_decode",
+                                    fused_rope=True, use_cuda_graphs=True, **cross_mode(cases, switch),
                                     block_size=rows.PAGE, max_model_len=16384, max_num_seqs=16,
                                     max_num_batched_tokens=1024, gpu_memory_utilization=.8))
         runner.allocate_kv_cache()
         select(runner, True, {}, rms=True)
-        graphs = capture(runner)
+        graphs = capture(runner, switch)
         for name, case in cases.items():
-            diff, reproduced = compare(runner, graphs, inputs, case)
+            diff, reproduced = compare(runner, graphs, inputs, case, switch)
             if diff:
                 report["mismatches"][name] = diff
             else:

@@ -17,10 +17,11 @@ from pd.agentic import encode
 from scripts.run_v2_matrix import jobs, read
 
 IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
-FIXED_SWITCHES = (*IO_SWITCHES, "decode_tiles", "reuse_staged_prefix")
+DECODE_SWITCHES = ("decode_tiles", "decode_qkv")
+FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, "reuse_staged_prefix")
 
 
-def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, reuse_staged_prefix=False):
+def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_qkv=False, reuse_staged_prefix=False):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -28,10 +29,11 @@ def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, reuse_s
             or 0 not in suites[0]["seeds"] or "fixed_arrivals" in suites[0]):
         raise ValueError("Expected the original five-version GPU matrix on port 21301 with seed 0")
     suite = suites[0]
-    if decode_tiles:
-        if matrix.get("decode_tiles", 0):
-            raise ValueError("Start from a control matrix with decode_tiles disabled")
-        matrix = dict(matrix, decode_tiles=1)
+    for name, enabled in (("decode_tiles", decode_tiles), ("decode_qkv", decode_qkv)):
+        if enabled:
+            if matrix.get(name, 0):
+                raise ValueError(f"Start from a control matrix with {name} disabled")
+            matrix = dict(matrix, **{name: 1})
     if io_switch is not None:
         settings = matrix.get("settings", {})
         if (io_switch not in IO_SWITCHES or any(settings.get(k, 0) for k in IO_SWITCHES)
@@ -79,12 +81,13 @@ def main(argv=None):
     parser.add_argument("--fixed-arrivals", required=True, help="Closed-loop results.jsonl with its summary")
     parser.add_argument("--io-switch", choices=IO_SWITCHES, help="Enable one implementation switch for all rounds")
     parser.add_argument("--decode-tiles", action="store_true", help="Capture page-aligned split Decode on D")
+    parser.add_argument("--decode-qkv", action="store_true", help="Pack Qwen2 QKV in 2/4-row D graphs")
     parser.add_argument("--reuse-staged-prefix", nargs="?", type=int, choices=(0, 1), const=1, default=0,
                         help="Enable D staged prefix reuse alongside the chosen I/O and kernel settings")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles,
-                    reuse_staged_prefix=args.reuse_staged_prefix)
+                    decode_qkv=args.decode_qkv, reuse_staged_prefix=args.reuse_staged_prefix)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}
     for name, design in designs.items():

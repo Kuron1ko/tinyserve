@@ -36,6 +36,7 @@ def make_engine(cfg, role):
                          fused_rms=bool(cfg.fused_rms),
                          prefill_tiles=role == "P" and bool(cfg.prefill_tiles),
                          decode_tiles=role == "D" and bool(cfg.decode_tiles),
+                         decode_qkv=role == "D" and bool(cfg.decode_qkv),
                          max_num_batched_tokens=cfg.max_batched_tokens,
                          gpu_memory_utilization=cfg.gpu_memory_utilization,
                          enable_prefix_caching=role == "P", use_cuda_graphs=role == "D" and cfg.decode_execution == "graph"))

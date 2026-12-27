@@ -15,10 +15,16 @@ def matrix(root, card, plan, enabled, switch="reuse_evicted_pages"):
     if switch == STAGING:
         config["settings"] = {STAGING: enabled, "prefill_history_progress": 1}
         (root / "matrix.json").write_bytes(encode(config))
+    kernels = {}
+    if switch == "decode_qkv":
+        kernels = dict(attention_backend="triton_split_decode", decode_execution="graph",
+                       fused_rope=1, decode_tiles=1, decode_qkv=enabled)
+        config.update(kernels)
+        (root / "matrix.json").write_bytes(encode(config))
     for i, job in enumerate(jobs(config)):
         folder = location(root, job) / "attempt_001"
         reset = read(folder / "reset.json")
-        reset["config"].update(job["reset"])
+        reset["config"].update(job["reset"], **kernels)
         reset["config"][switch] = enabled
         (folder / "reset.json").write_bytes(encode(reset))
         events = list(map(json.loads, (folder / "events.jsonl").read_bytes().splitlines()))
@@ -116,6 +122,9 @@ class FixedReuseTests(unittest.TestCase):
     def test_paired_report(self):
         self.paired_report("reuse_evicted_pages")
 
+    def test_paired_qkv_report(self):
+        self.paired_report("decode_qkv")
+
     def paired_report(self, switch):
         with TemporaryDirectory() as temp:
             base = Path(temp)
@@ -158,6 +167,11 @@ class FixedReuseTests(unittest.TestCase):
             metric = report["B"]["metrics"]["ttft_mean_ms"]
             self.assertEqual((metric["paired_pct"], metric["improved"]), (-50, 10))
             folder = root / "fixed06/s0/D/attempt_001"
+            if switch == "decode_qkv":
+                with self.assertRaisesRegex(ValueError, "decode_qkv"):
+                    inspect(folder, 0, 0, "decode_qkv")
+                return
+            inspect(folder, 0, 0, "decode_qkv")  # pre-switch archive
             with self.assertRaisesRegex(ValueError, "order"):
                 inspect(folder, 1, 25)
             with self.assertRaisesRegex(ValueError, "reuse_evicted_pages"):

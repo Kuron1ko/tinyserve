@@ -26,7 +26,7 @@ from scripts.run_v2_matrix import client_args, jobs, read
 from scripts.v2_growth import plans as growth_plans
 
 
-def design(base, cohorts, suffix, *, decode_tiles=False):
+def design(base, cohorts, suffix, *, decode_tiles=False, decode_qkv=False):
     rounds = []
     for i in range(5):
         number = i + (1 if suffix == "01" else 6)
@@ -35,26 +35,28 @@ def design(base, cohorts, suffix, *, decode_tiles=False):
             rounds.append(dict(s, name=f"growth{number:02d}_{s['name']}", variants=order, seeds=[0]))
     matrix = dict(base, url=f"http://127.0.0.1:215{suffix}", suites=rounds,
                   settings=dict(base["settings"], prefill_history_progress=1))
-    if base.get("decode_tiles", 0):
+    if base.get("decode_tiles", 0) or base.get("decode_qkv", 0):
         raise ValueError("Start with the original expansion template")
     if decode_tiles:
         matrix["decode_tiles"] = 1
+    if decode_qkv:
+        matrix["decode_qkv"] = 1
     list(jobs(matrix))
     return matrix
 
 
-def plans(frozen, *, decode_tiles=False):
+def plans(frozen, *, decode_tiles=False, decode_qkv=False):
     files = growth_plans(frozen)
     a, b = [files[f"artifacts/plans/tilesGrowth{k}.json"] for k in ("01", "23")]
     cohorts = sorted(a["suites"] + b["suites"], key=lambda s: s["name"])
     if len(cohorts) != 5 or not all(s["first_turn_only"] for s in cohorts):
         raise ValueError("Expected five first-turn expansion groups")
     return ({Path(s["roots_file"]): files[s["roots_file"]] for s in cohorts},
-            {f"fixedGrowth{k}.json": design(a, cohorts, k, decode_tiles=decode_tiles) for k in ("01", "23")})
+            {f"fixedGrowth{k}.json": design(a, cohorts, k, decode_tiles=decode_tiles, decode_qkv=decode_qkv) for k in ("01", "23")})
 
 
-def generate(frozen, out, *, decode_tiles=False):
-    roots, matrices = plans(frozen, decode_tiles=decode_tiles)
+def generate(frozen, out, *, decode_tiles=False, decode_qkv=False):
+    roots, matrices = plans(frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
     for path, value in {**roots, **{out / k: v for k, v in matrices.items()}}.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
@@ -124,8 +126,8 @@ def summarize(rounds, names):
     return result
 
 
-def report(roots, frozen, *, decode_tiles=False):
-    cohorts, designs = plans(frozen, decode_tiles=decode_tiles)
+def report(roots, frozen, *, decode_tiles=False, decode_qkv=False):
+    cohorts, designs = plans(frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
     hashes = expected_plans(frozen, cohorts, designs["fixedGrowth01.json"])
     rounds, signatures, order = defaultdict(dict), {}, {}
     lags = {"B": [], "C": []}
@@ -171,6 +173,8 @@ def report(roots, frozen, *, decode_tiles=False):
                   groups={label: summarize(rounds, names) for label, names in partitions.items()})
     if decode_tiles:
         result["decode_tiles"] = 1
+    if decode_qkv:
+        result["decode_qkv"] = 1
     return result
 
 
@@ -185,11 +189,12 @@ def main(argv=None):
     for parser in (plan, analyze):
         parser.add_argument("--frozen", type=Path, default=Path("artifacts/frozen"))
         parser.add_argument("--decode-tiles", action="store_true")
+        parser.add_argument("--decode-qkv", action="store_true")
     args = p.parse_args(argv)
     if args.command == "plan":
-        generate(args.frozen, args.out, decode_tiles=args.decode_tiles)
+        generate(args.frozen, args.out, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv)
     else:
-        result = report(args.roots, args.frozen, decode_tiles=args.decode_tiles)
+        result = report(args.roots, args.frozen, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 

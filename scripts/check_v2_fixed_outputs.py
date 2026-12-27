@@ -24,6 +24,7 @@ from scripts.analyze_v2 import read_rows
 from scripts.compare_v2_fixed_io import DEFAULT, FIXED_SWITCHES, build
 from scripts.prepare_v2_rope_rows import TILES, _check_shape, save
 from scripts.run_v2_matrix import next_attempt, read
+from scripts.v2_fixed_plans import DECODE_SWITCHES
 
 ARMS = ("off", "on")
 MODE = "packed_prefill+prefill_tiles+fused_rope+fused_rms"
@@ -53,7 +54,7 @@ def mismatches(folders):
                 raise ValueError("Ambiguous trace row")
             cfg = read(folder / "reset.json")["config"]
             pair[arm] = dict(case, expected_sha256=token_digest(tokens[:steps+1]),
-                             decode_tiles=cfg.get("decode_tiles", 0))
+                             **{k: cfg.get(k, 0) for k in DECODE_SWITCHES})
         yield pair
 
 
@@ -81,15 +82,34 @@ def check_plan(plan):
     for name, case in cases.items():
         base, arm = name.rsplit("/", 1)
         peer = cases.get(base + ("/on" if arm == "off" else "/off"))
-        tiles = case.get("decode_tiles", 0)
-        if type(tiles) is not int or tiles not in (0, 1) or (
-                tiles != (int(arm == "on") if plan["switch"] == "decode_tiles"
-                          else (peer or {}).get("decode_tiles", 0))):
-            raise ValueError("Mismatched decode_tiles mode in paired traces")
+        for key in DECODE_SWITCHES:
+            flag = case.get(key, 0)
+            expected = int(arm == "on") if plan["switch"] == key else (peer or {}).get(key, 0)
+            if type(flag) is not int or flag not in (0, 1) or flag != expected:
+                raise ValueError(f"Mismatched {key} mode in paired traces")
         if (arm not in ARMS or not peer or len(peer["decode"]) != len(case["decode"])
                 or case["turns"][-1]["digest"] != peer["turns"][-1]["digest"]
                 or case["expected_sha256"] == peer["expected_sha256"]):
             raise ValueError("Missing or invalid paired shapes")
+
+
+def decode_mode(case):
+    return tuple(case.get(k, 0) for k in DECODE_SWITCHES)
+
+
+def capture_modes(runner, cases):
+    """All QKV storage must already be stable before capturing the first graph."""
+    graphs = {}
+    for mode in sorted({decode_mode(c) for c in cases.values() if c["decode"]}):
+        for key, flag in zip(DECODE_SWITCHES, mode):
+            setattr(runner.cfg, key, bool(flag))
+        runner.graphs = {}
+        runner.capture_cuda_graphs()
+        graphs[mode] = runner.graphs
+    # Both switches are D-only. In particular, one-token P chunks stay eager.
+    for key in DECODE_SWITCHES:
+        setattr(runner.cfg, key, False)
+    return graphs
 
 
 def verify(plan, model, workload):
@@ -112,21 +132,15 @@ def verify(plan, model, workload):
     torch.set_num_threads(1)
     with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
         runner = ModelRunner(Config(model=str(model), attention_backend="triton_split_decode",
+                                    decode_qkv=any(c.get("decode_qkv", 0) for c in cases.values()),
+                                    fused_rope=True, use_cuda_graphs=True,
                                     block_size=rows.PAGE, max_model_len=16384, max_num_seqs=16,
                                     max_num_batched_tokens=1024, gpu_memory_utilization=.8))
         runner.allocate_kv_cache()
         select(runner, True, {}, rms=True)
-        # Capture both graph maps on the same model. Prefill remains on
-        # the original P path, even for a one-token final chunk.
-        graphs = {}
-        for flag in sorted({c.get("decode_tiles", 0) for c in cases.values() if c["decode"]}):
-            runner.cfg.decode_tiles = bool(flag)
-            runner.graphs = {}
-            runner.capture_cuda_graphs()
-            graphs[flag] = runner.graphs
-        runner.cfg.decode_tiles = False
+        graphs = capture_modes(runner, cases)
         for name, case in cases.items():
-            runner.graphs = graphs.get(case.get("decode_tiles", 0), {})
+            runner.graphs = graphs.get(decode_mode(case), {})
             before = runner.decode_graph_replays
             result = rows.replay(runner, inputs, case, "prefill", prefill_tiles=True)
             if runner.decode_graph_replays - before != len(case["decode"]):
