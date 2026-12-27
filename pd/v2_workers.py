@@ -68,6 +68,8 @@ class CacheWorker:
             self.pending.clear()
             self.scheduler = deepcopy(self.empty_scheduler)
             self.pressure.update(0)
+            self.paused = False
+            self._last_pressure = (False, False)
         self.last_metrics = 0
         self.event("reset", generation=m["generation"])
 
@@ -78,6 +80,16 @@ class CacheWorker:
             super().close()
 
     def metrics(self, **fields):
+        # Prefill calls this every iteration with its unique unacknowledged
+        # bytes and effective forward gate. Record edges before metrics sampling.
+        if self.role == "P":
+            gates = (self.paused, fields["paused"])
+            if gates != self._last_pressure:
+                self._last_pressure = gates
+                self.event("p_backpressure", admission_paused=gates[0], forward_paused=gates[1],
+                           pending_kv_bytes=fields["pending_kv_bytes"],
+                           waiting_admission=fields["waiting_admission"],
+                           resume_kv_bytes=self.pressure.low, pending_limit_bytes=self.pressure.high)
         self.flush_cache_events()
         if time.monotonic() - self.last_metrics >= .25:
             super().metrics(**fields, cache=self.kv.stats(), variant=self.cfg.variant,
@@ -103,6 +115,7 @@ class V2Prefill(CacheWorker, PrefillWorker):
         self.pending = {}
         self.empty_scheduler = deepcopy(self.scheduler)
         self.paused = False
+        self._last_pressure = (False, False)
         self.prefetch_due = False
 
     def cancel(self, rid, reason, publish=False):

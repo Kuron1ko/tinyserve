@@ -13,8 +13,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.config import FUSED_KERNELS
-from scripts.run_v2_matrix import (check_fused_kernels, jobs, location, matrix_fused_kernels,
-                                   matrix_history_pages, matrix_overlap, next_attempt, read, run)
+from scripts.run_v2_matrix import (check_launch_settings, jobs, location, matrix_fused_kernels,
+                                   matrix_history_pages, matrix_overlap, matrix_resume_bytes,
+                                   next_attempt, read, run)
 
 
 def decode_mode(config):
@@ -33,6 +34,7 @@ def decode_mode(config):
             or any("decode_execution" in s or "decode_execution" in s.get("settings", {}) for s in suites)):
         raise ValueError("Set decode_execution only at matrix top level, outside suites and reset settings")
     matrix_fused_kernels(config)
+    matrix_resume_bytes(config)
     mode = config.get("decode_execution", "eager")
     if mode not in ("eager", "graph"):
         raise ValueError("decode_execution must be eager or graph")
@@ -85,6 +87,8 @@ def server(config, devices, variant, logdir):
            "--prefill-chunk-tokens", "512", "--max-batched-tokens", "1024",
            "--max-num-seqs", "16", "--max-model-len", "16384", "--reserve-timing", "admission",
            "--trace", str(trace)]
+    if "resume_kv_bytes" in config:
+        cmd += ["--resume-kv-bytes", str(config["resume_kv_bytes"])]
     if variant != "V1":
         cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
         for name in FUSED_KERNELS:
@@ -153,7 +157,7 @@ def main(argv=None):
                 folder, done = next_attempt(location(args.root, job), True)
                 if not done:
                     break
-                check_fused_kernels(config, read(folder / "reset.json")["config"])
+                check_launch_settings(config, read(folder / "reset.json")["config"])
             else:
                 return
         directory = args.root / "servers" / str(time.time_ns())

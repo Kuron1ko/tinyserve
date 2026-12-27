@@ -14,7 +14,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.agentic import digest, encode
-from pd.config import FUSED_KERNELS
+from pd.config import FUSED_KERNELS, PDConfig
 
 
 def read(path):
@@ -84,6 +84,33 @@ def check_fused_kernels(config, effective):
             raise ValueError(f"Server {name} differs from matrix. Restart with the requested kernel.")
 
 
+def matrix_resume_bytes(config):
+    """The resume threshold belongs to the service, never to a reset."""
+    key = "resume_kv_bytes"
+    suites = config.get("suites", [])
+    for name in (key, "pending_kv_bytes"):
+        if (name in config.get("settings", {})
+                or any(name in s or name in s.get("settings", {}) for s in suites)):
+            raise ValueError(f"{name} cannot be set per suite or reset")
+    if "pending_kv_bytes" in config:
+        raise ValueError("pending_kv_bytes is fixed at 256 MiB")
+    value = config.get(key, PDConfig.resume_kv_bytes)
+    if type(value) is not int or not 0 <= value < PDConfig.pending_kv_bytes:
+        raise ValueError("Set integer 0 <= resume_kv_bytes < 256 MiB at matrix top level")
+    return value
+
+
+def check_launch_settings(config, effective):
+    check_fused_kernels(config, effective)
+    # Earlier matrices may target an independently launched service.
+    if "resume_kv_bytes" in config:
+        expected = {"resume_kv_bytes": matrix_resume_bytes(config),
+                    "pending_kv_bytes": PDConfig.pending_kv_bytes}
+        for key, value in expected.items():
+            if type(effective.get(key)) is not int or effective[key] != value:
+                raise ValueError(f"Server {key} differs from matrix. Restart with {key}={value}.")
+
+
 def matrix_fused_rope(config):
     return matrix_fused_kernels(config)["fused_rope"]
 
@@ -96,6 +123,7 @@ def check_fused_rope(config, effective):
 
 def jobs(config):
     matrix_fused_kernels(config)
+    matrix_resume_bytes(config)
     seen = set()
     overlap = matrix_overlap(config)
     history_pages = matrix_history_pages(config)
@@ -277,7 +305,7 @@ def run_one(client, config, job, folder, tokenizer, trace, align):
         if (reset.get("status") != "ok"
                 or any(reset["config"].get(k) != v for k, v in job["reset"].items())):
             raise RuntimeError(f"Unexpected reset response: {reset}")
-        check_fused_kernels(config, reset["config"])
+        check_launch_settings(config, reset["config"])
         when = time.monotonic()
         start = trace.stat()
         record["trace_start"] = start.st_size
@@ -344,7 +372,7 @@ def run(config, root, trace=None, dry_run=False, resume=False):
             folder, done = next_attempt(location(root, job), resume)
             print(f"[{n}/{len(schedule)}] {'verified' if done else 'running'} {folder}", flush=True)
             if done:
-                check_fused_kernels(config, read(folder / "reset.json")["config"])
+                check_launch_settings(config, read(folder / "reset.json")["config"])
                 check_run(folder, job, alignment)
                 continue
             row = run_one(client, config, job, folder, tokenizer, trace, alignment)

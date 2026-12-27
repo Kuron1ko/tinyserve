@@ -138,6 +138,12 @@ def optimization_plans(expansion, limited):
             # each arm and alternate arm order between the two card pairs.
             rope[f"rope{tag}{suffix}"] = dict(staged(port, seeds, order), fused_rope=value)
             rope[f"rms{tag}{suffix}"] = dict(staged(port + 600, seeds, order), fused_rope=1, fused_rms=value)
+        # Restart the same card pair for each hysteresis threshold. Neither
+        # arm changes the high threshold, the FIFO order or recovery reserve.
+        for tag, mib in (("Low", 128), ("High", 224)):
+            rope[f"resume{tag}{suffix}"] = dict(
+                staged(port + 900, seeds, order), fused_rope=1, fused_rms=1,
+                resume_kv_bytes=mib << 20)
         # Run the smaller seed shard on the cards with more primary rounds.
         revisit_seeds = [0, 1] if suffix == "01" else [2, 3, 4]
         revisit_order = "A B0 B C D" if suffix == "01" else "B C D A B0"
