@@ -82,6 +82,38 @@ def compare(root):
                 requests_per_arm=pairs["C->off"]["greedy_total"], seeds=seeds, pairs=pairs)
 
 
+def slowest_two(events, requests):
+    """Keep late reservations distinct from waiting to promote after receipt."""
+    rows = sorted(requests, key=lambda row: row["token_times_s"][0], reverse=True)[:2]
+    stamps = {r["request_id"]: {} for r in rows}
+    for event in events:
+        rid = event.get("rid")
+        if event.get("role") != "D" or rid not in stamps:
+            continue
+        t = stamps[rid]
+        kind = event["kind"]
+        if kind == "state" and event["state"] in ("wait_reserve", "reserved", "wait_promote"):
+            t[event["state"]] = event["time"]
+        elif kind == "reserve_decision":
+            t["layer"] = event["layer"]
+        elif kind == "occupancy" and event["reason"] == "promotion":
+            t["allocated"] = event["time"]
+        elif kind == "stage_copy" and event["direction"] == "L2->L1":
+            t["copy_ms"] = event["elapsed_ms"]
+    out = []
+    for r in rows:
+        t = stamps[r["request_id"]]
+        cpu = t["layer"] == "cpu"
+        reserve = (t["reserved"] - t["wait_reserve"]) * 1000
+        wait = (t["allocated"] - t["wait_promote"]) * 1000 if cpu else 0.
+        copy = t["copy_ms"] if cpu else 0.
+        if min(reserve, wait, copy) < 0:
+            raise ValueError("Negative D stage duration")
+        out.append(dict(client_id=r["client_id"], ttft_ms=r["token_times_s"][0] * 1000,
+                        layer=t["layer"], reserve_ms=reserve, wait_promote_ms=wait, copy_ms=copy))
+    return out
+
+
 def cache_metrics(report):
     """Sum counts before dividing. Censor incomplete five-second windows independently."""
     root = Path(report["root"])
@@ -90,8 +122,11 @@ def cache_metrics(report):
         rows = {}
         for seed, group in report["seeds"].items():
             folder = root / group[arm]["directory"]
-            info = analyze(read_rows(folder / "events.jsonl"), read_rows(folder / "results.jsonl"), 5.)["v2_3"]
-            rows[seed] = dict(reusable=info["reusable_tokens"], saved=info["saved_tokens"],
+            events = list(read_rows(folder / "events.jsonl"))
+            requests = list(read_rows(folder / "results.jsonl"))
+            info = analyze(events, requests, 5.)["v2_3"]
+            rows[seed] = dict(slowest_two=slowest_two(events, requests),
+                              reusable=info["reusable_tokens"], saved=info["saved_tokens"],
                               recomputed=info["recomputed_tokens"],
                               L1=info["layers"]["L1"], L2=info["layers"]["L2"])
         totals = {key: sum(r[key] for r in rows.values()) for key in ("reusable", "saved", "recomputed")}

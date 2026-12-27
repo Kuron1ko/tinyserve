@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from pd.agentic import digest, encode, token_digest
-from scripts.compare_v2_recency import cache_metrics, compare, main
+from scripts.compare_v2_recency import cache_metrics, compare, main, slowest_two
 from scripts.run_v2_matrix import jobs, location, read
 from scripts.v2_plans import optimization_plans, plans
 
@@ -60,7 +60,24 @@ class RecencyTests(unittest.TestCase):
             if job["suite"] == "recency1on":
                 self.on = job
 
-    def test_cache_rates_pool_counts_with_censored_events(self):
+    def test_wait_and_transfer_are_separate_in_client_tail(self):
+        rows = [dict(request_id=i, client_id=str(i), token_times_s=[i]) for i in (1, 3, 2)]
+        events = []
+        for rid in (2, 3):
+            e = dict(role="D", rid=rid)
+            events.extend([dict(e, kind="state", state="wait_reserve", time=0.),
+                           dict(e, kind="reserve_decision", layer="cpu" if rid == 3 else "gpu"),
+                           dict(e, kind="state", state="reserved", time=.5)])
+        events.extend([dict(e, kind="state", state="wait_promote", time=1.),
+                       dict(e, kind="occupancy", reason="promotion", time=2.),
+                       dict(e, kind="stage_copy", direction="L2->L1", elapsed_ms=10.)])
+        a, b = slowest_two(events, rows)
+        self.assertEqual((a["client_id"], a["reserve_ms"], a["wait_promote_ms"], a["copy_ms"]),
+                         ("3", 500., 1000., 10.))
+        self.assertEqual((b["layer"], b["wait_promote_ms"], b["copy_ms"]), ("gpu", 0., 0.))
+
+    @patch("scripts.compare_v2_recency.slowest_two", return_value=[])
+    def test_cache_rates_pool_counts_with_censored_events(self, _):
         def sample(i):
             layers = dict(L1=dict(observed=0, wrong=0, censored=0),
                           L2=dict(observed=i, wrong=int(i > 0), censored=1))
