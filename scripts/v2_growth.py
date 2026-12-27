@@ -78,6 +78,13 @@ def plans(frozen):
     files["artifacts/plans/stageRelock01.json"] = dict(
         relock, url="http://127.0.0.1:19801",
         settings=dict(relock["settings"], input_staging="prefill", reuse_staging_refusal=1))
+    # Complete the four remaining expansion groups on the same execution path.
+    # stageRelock01 already supplies shared27 for all five seeds.
+    other = [suite for suite in suites if suite is not shared]
+    for suffix, groups in (("01", other[1::2]), ("23", other[::2])):
+        files[f"artifacts/plans/stageGrowth{suffix}.json"] = dict(
+            files["artifacts/plans/stageRelock01.json"], url=f"http://127.0.0.1:200{suffix}",
+            suites=[dict(s, variants=["B", "C"], seeds=list(range(5))) for s in groups])
     for label, port, indices in (("confirm01", 8110, (0, 1, 4)), ("confirm23", 8111, (2, 3))):
         more = [dict(suites[i], variants=["C", "B"], seeds=[1, 2, 3, 4]) for i in indices]
         files[f"artifacts/plans/{label}.json"] = dict(base, url=f"http://127.0.0.1:{port}", suites=more)

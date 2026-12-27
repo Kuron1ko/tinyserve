@@ -1,0 +1,247 @@
+"""Single-GPU replay of two numerical discrepancies in the inputs01/23 traces.
+
+Use audited input IDs and the real P row shapes. For the three D steps use
+the recorded graph bucket, row order and context lengths. Peers are independent
+fillers, without transport, scheduler races or physical page migration.
+
+Pass the two run directories directly or append --export-plan plan.json to
+save just the shapes and input digests. Run --plan plan.json
+with the same frozen inputs and a local Qwen2.5-1.5B directory on the test host.
+"""
+import argparse
+from collections import Counter, defaultdict
+import contextlib
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pd.agentic import token_digest
+
+
+PAGE = 256
+
+
+def trace(directory, prefix, turn, steps):
+    rows = {r["request_id"]: r for r in map(json.loads, (directory / "results.jsonl").read_bytes().splitlines())}
+    chain = sorted((rid for rid, r in rows.items() if r["client_id"].startswith(prefix)
+                    and r["turn"] <= turn), key=lambda rid: rows[rid]["turn"])
+    if [rows[r]["turn"] for r in chain] != list(range(turn + 1)):
+        raise ValueError("Ambiguous or incomplete session")
+    target = chain[-1]
+    batches, hits, decode, submitted = defaultdict(list), {}, [], Counter()
+    previous = []
+    with (directory / "events.jsonl").open("rb", buffering=1024 * 1024) as stream:
+        for line in stream:
+            if not any(k in line for k in (b'"prefill_step"', b'"decode_batch"', b'"cache_lookup"')):
+                continue
+            e = json.loads(line)
+            rid = e["rid"]
+            if e["kind"] == "cache_lookup":
+                hits[rid, e["role"]] = e["l1_pages"] + e["l2_pages"]
+            elif e["kind"] == "prefill_step":
+                batches[e["start_s"]].append((rid, e["start"], e["tokens"]))
+            elif e["kind"] == "decode_batch" and len(decode) < steps:
+                ids = e["rids"]
+                if target in ids:
+                    if decode and (not e["lookahead"] or any(r not in previous for r in ids)):
+                        raise ValueError("Expected consecutive lookahead batches")
+                    decode.append([(r == target, rows[r]["input_tokens"] + submitted[r],
+                                    previous.index(r) if r in previous else None) for r in ids])
+                previous = ids
+                submitted.update(ids)
+    if len(decode) != steps or (steps and hits[target, "D"]):
+        raise ValueError("D replay requires a complete transfer and complete batch trace")
+    turns = []
+    for rid in chain:
+        r = rows[rid]
+        plan = [[(k == rid, start, count, rows[k]["input_tokens"]) for k, start, count in batch]
+                for batch in batches.values() if any(k == rid for k, _, _ in batch)]
+        turns.append(dict(digest=r["input_sha256"], cached=hits[rid, "P"] * PAGE, batches=plan))
+    return dict(turns=turns, decode=decode, expected=rows[target]["output_token_ids"][:steps+1])
+
+
+def prompts(path, cases):
+    needed = {t["digest"] for case in cases.values() for t in case["turns"]}
+    found = {}
+    with path.open("rb", buffering=1024 * 1024) as stream:
+        for line in stream:
+            for row in json.loads(line)["turns"]:
+                digest = row["input_sha256"]
+                if digest in needed:
+                    ids = row["prompt_token_ids"]
+                    if token_digest(ids) != digest:
+                        raise ValueError("Frozen input hash mismatch")
+                    found[digest] = ids
+    if found.keys() != needed:
+        raise ValueError("Missing frozen input")
+    return found
+
+
+def validate(case, inputs):
+    old = []
+    for t in case["turns"]:
+        ids = inputs[t["digest"]]
+        pos = t["cached"]
+        if pos % PAGE or pos > len(old) or ids[:pos] != old[:pos]:
+            raise ValueError("Cached pages cannot be reconstructed from the previous turn")
+        for batch in t["batches"]:
+            (start, count, length), = [(s, n, l) for active, s, n, l in batch if active]
+            if pos != start or length != len(ids) or count <= 0:
+                raise ValueError("Invalid prefill cursor")
+            pos += count
+        if pos != len(ids):
+            raise ValueError("Incomplete prefill")
+        old = ids
+    for i, batch in enumerate(case["decode"]):
+        (start, source), = [(s, prev) for active, s, prev in batch if active]
+        if start != len(old) + i or (i and (source is None or not case["decode"][i-1][source][0])):
+            raise ValueError("Invalid decode cursor or predecessor")
+
+
+def replay(runner, inputs, case, mode):
+    import numpy as np
+    import torch
+    from serve import Request, SamplingParams, ScheduledRequest
+
+    runner.packed_prefill = mode in ("both", "prefill")
+    runner.persistent_decode = mode in ("both", "decode")
+    caches = [layer.self_attn.kv_cache for layer in runner.model.layers]
+    params = SamplingParams(temperature=0, ignore_eos=True)
+    for c in caches:
+        c[:, :65].zero_()
+
+    def row(active, start, count, length, free):
+        # The first 64 pages are exclusively the target's, across turns.
+        req = current if active else Request("peer", [1] * length, params)
+        base = 1 if active else free
+        end = base + (start + count + PAGE - 1) // PAGE
+        req.block_ids = list(range(base, end))
+        req.num_computed_tokens = start + count
+        return ScheduledRequest(req, start, count), max(end, free)
+
+    def digest(data):
+        return hashlib.sha256(data.contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
+
+    def kv(n):
+        pages = (n + PAGE - 1) // PAGE
+        return digest(torch.stack([c[:, 1:pages+1].flatten(1, 2)[:, :n] for c in caches]))
+
+    def prepare(batch):
+        free, result = 65, []
+        for item in batch:
+            step, free = row(*item, free)
+            result.append(step)
+        if free > caches[0].shape[1]:
+            raise RuntimeError("Insufficient scratch pages")
+        for c in caches:
+            c[:, 65:free].zero_()
+        return result
+
+    for turn in case["turns"]:
+        current = Request("current", inputs[turn["digest"]], params)
+        current.num_cached_tokens = turn["cached"]
+        for batch in turn["batches"]:
+            samples, scores = runner.run(prepare(batch))
+        finished = [active for active, s, n, length in batch if s+n == length]
+        index = finished.index(True)
+    tokens, logits = [samples[index]], [scores[index]]
+    prompt_digest = kv(current.prompt_len)
+    prior = None
+    for rows in case["decode"]:
+        # Real predecessors for target and subsequent graph rows. Only peers
+        # in the first step have no predecessor tensor, so give them token 1.
+        batch = prepare([(active, s, 1, 1) for active, s, _ in rows])
+        src = tuple(-prev-1 if prior is not None else tokens[0] if active else 1
+                    for active, _, prev in rows)
+        prior, scores = runner.run(batch, overlap_ids=src, previous_tokens=prior)
+        idx, = [i for i, r in enumerate(rows) if r[0]]
+        tokens.append(int(prior[idx]))
+        logits.append(scores[idx])
+    logits = torch.stack(logits)
+    if not torch.isfinite(logits).all().item():
+        raise RuntimeError("Non-finite logits")
+    final = logits[-1].cpu().numpy()
+    return dict(tokens=tokens, top2=[[int(i), float(final[i])] for i in np.argsort(-final, kind="stable")[:2]],
+                p_kv=prompt_digest, d_kv=kv(current.prompt_len + len(case["decode"])) if prior is not None else None,
+                logits=digest(logits))
+
+
+def collect(roots):
+    cases = {}
+    for root in roots:
+        for file in sorted(root.glob("inputs*/s*/B/attempt_001/results.jsonl")):
+            suite = file.parents[3].name
+            cases["f46fa5-3/" + suite] = trace(file.parent, "f46fa5", 3, 0)
+            if suite.startswith("inputs1"):
+                cases["76d82b-1/" + suite] = trace(file.parent, "76d82b", 1, 3)
+    if not cases:
+        raise ValueError("No inputs01/23 records found")
+    a, b = ("76d82b-1/inputs1" + tag for tag in ("legacy", "prefill"))
+    if a in cases and b in cases:
+        for p, d, label in ((a, b, "legacyP-alternateD"), (b, a, "alternateP-legacyD")):
+            cases["cross/" + label] = dict(cases[p], decode=cases[d]["decode"], expected=None)
+    return cases
+
+
+def export_plan(path, cases):
+    shapes = {name: dict(turns=c["turns"], decode=c["decode"]) for name, c in cases.items()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(shapes, separators=(",", ":")), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("roots", nargs="*", type=Path)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--export-plan", type=Path)
+    parser.add_argument("--workload", type=Path, default=Path("artifacts/frozen/evaluation.jsonl"))
+    parser.add_argument("--model", type=Path, default=Path("models/Qwen2.5-1.5B"))
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if bool(args.roots) == bool(args.plan):
+        parser.error("Provide either the input run directories or --plan")
+    cases = json.loads(args.plan.read_bytes()) if args.plan else collect(args.roots)
+    if not cases:
+        parser.error("Empty plan")
+    if args.export_plan:
+        export_plan(args.export_plan, cases)
+        return
+    ids = prompts(args.workload, cases)
+    for case in cases.values():
+        validate(case, ids)
+    if not args.model.is_dir():
+        parser.error("Supply a local Qwen2.5-1.5B directory")
+    import torch
+    from serve import Config, ModelRunner
+
+    torch.set_num_threads(1)
+    torch.cuda.set_device(0)
+    report = {}
+    with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
+        runner = ModelRunner(Config(model=str(args.model), attention_backend="triton_split_decode",
+                                    block_size=PAGE, max_model_len=16384, max_num_seqs=16,
+                                    max_num_batched_tokens=1024, gpu_memory_utilization=.8))
+        runner.allocate_kv_cache()
+        runner.capture_cuda_graphs()
+        for name, case in cases.items():
+            modes = ["legacy", "both"]
+            if case["decode"]:
+                modes += ["prefill", "decode"]
+            outputs = {mode: replay(runner, ids, case, mode) for mode in modes}
+            match = all(o == outputs["legacy"] for o in outputs.values())
+            report[name] = dict(outputs=outputs, implementations_match=match, **case)
+            print(name, case.get("expected"), outputs["legacy"]["tokens"], outputs["legacy"]["top2"], match)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        data = dict(gpu=torch.cuda.get_device_name(0), torch=torch.__version__, cases=report)
+        args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if not all(c["implementations_match"] for c in report.values()):
+        raise SystemExit("Fixed shapes diverged across input implementations")
+
+
+if __name__ == "__main__":
+    main()
