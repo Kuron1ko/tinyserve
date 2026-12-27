@@ -33,8 +33,9 @@ NOTES = {
     "phases": "Previous D token -> decode_batch -> runner_start -> runner_end -> D token. "
               "Runner is executor wall time. Post includes CUDA completion, polling and earlier batch rows.",
     "unattributed": "Incomplete batch timing leaves all four phases null. ITL still counts.",
-    "overlap": "All D requests. Movement spans through completion observation, not DMA time or causal "
-               "attribution. Spans can intersect multiple phases or requests. Ref burst >100 cache_ref.",
+    "overlap": "All D requests. Excludes zero-byte promotions. Movement spans through completion "
+               "observation and can intersect multiple phases or requests. Ref burst >100 cache_ref. "
+               "Overlap does not establish causation or measure DMA time.",
     "no_progress": "An explicit repeated pause before any new token after recovery.",
 }
 
@@ -54,6 +55,12 @@ class Activity:
             self.owners.append(e.get("rid"))
             return
         if kind == "cache_move":
+            # Reattaching an unchanged GPU page still emits a logical L2 hit.
+            # Time until that event is observed need not include any host I/O.
+            if e.get("copy_elided") and (e.get("bytes") != 0 or e.get("logical_bytes", 0) <= 0):
+                raise ValueError("Invalid copy-elided movement size")
+            if e.get("bytes") == 0:
+                return
             name = "writeback" if e["direction"] == "L1->L2" else e["reason"]
         elif kind == "stage_copy":
             name = "stage_out" if e["direction"] == "L1->L2" else "stage_in"

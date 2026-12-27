@@ -90,6 +90,21 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(table["phase_overlapping_gaps"]["queue"]["ref_burst"], 1)
         self.assertEqual(table["overlapping_gaps"]["prefetch"], 1)
 
+    def test_elided_promotions_do_not_overlap_host_copies(self):
+        elided = event("cache_move", 7, direction="L2->L1", reason="prefetch",
+                       copy_elided=True, bytes=0, logical_bytes=64)
+        actual = event("cache_move", 7, direction="L2->L1", reason="demand",
+                       copy_elided=False, bytes=64, elapsed_ms=1000)
+        trace = [token(1, 0), batch(3), step(7, 4, 6), elided,
+                 dict(elided, reason="demand", elapsed_ms=6000), actual, token(8, 1)]
+        row, = analyze(trace, {"a": client([1, 8])})
+        self.assertEqual(row["overlap"], {"demand": 1})
+        self.assertEqual(row["phase_overlap"], {"post": {"demand": 1}})
+        self.assertEqual(row["d_ms"], 7000)
+        for invalid in (dict(elided, bytes=64), dict(elided, logical_bytes=0)):
+            with self.assertRaisesRegex(ValueError, "copy-elided"):
+                analyze([token(1, 0), invalid, token(8, 1)], {"a": client([1, 8])})
+
     def test_independent_rankings_and_empty_gap_set(self):
         rows = analyze([token(0, 0), token(4, 1), token(5, 2)], {"a": client([0, 1, 3])})
         result = summarize(rows, top=1)

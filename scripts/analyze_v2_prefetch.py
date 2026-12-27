@@ -7,6 +7,8 @@ One episode starts at a D prefetch completion and ends at the next eviction
 of that L1 replica or at trace end. A temporary hit pin is not a grant. Count
 one confirmation at most per episode, including recovery relocks. Unresolved
 resident pages are right-censored. No estimate here measures DMA busy time.
+Copy-elided promotions start the same logical lifecycle but add no physical
+traffic to prefetch_bytes. Their page sizes contribute to prefetch_saved_bytes.
 """
 from __future__ import annotations
 
@@ -39,7 +41,10 @@ class Prefetch:
         self.starts = []
         self.counts = Counter(prefetched=0, confirmed_lookup=0, confirmed_recovery=0,
                               evicted_unconfirmed=0, unresolved=0, hit_pins=0,
-                              lookup_pages=0, prefetch_bytes=0, evicted_capacity_unconfirmed=0)
+                              lookup_pages=0, prefetch_bytes=0, prefetch_elided_pages=0,
+                              prefetch_saved_bytes=0, evicted_capacity_unconfirmed=0,
+                              promotion_pages=0, promotion_elided_pages=0,
+                              promotion_bytes=0, promotion_saved_bytes=0)
 
     def confirm(self, page, source):
         entry = self.live.get(page)
@@ -51,11 +56,24 @@ class Prefetch:
         if e.get("role") != "D":
             return
         kind, rid = e["kind"], e.get("rid")
-        if kind == "cache_move" and e["direction"] == "L2->L1" and e["reason"] == "prefetch":
+        if kind == "cache_move" and e["direction"] == "L2->L1":
+            elided = e.get("copy_elided", False)
+            if elided and (e["bytes"] != 0 or e.get("logical_bytes", 0) <= 0):
+                raise ValueError("Invalid copy-elided history promotion")
+            if not elided and (e["bytes"] <= 0 or e.get("logical_bytes", e["bytes"]) != e["bytes"]):
+                raise ValueError("Invalid physical history promotion")
+            self.counts["promotion_pages"] += 1
+            self.counts["promotion_bytes"] += e["bytes"]
+            if elided:
+                self.counts["promotion_elided_pages"] += 1
+                self.counts["promotion_saved_bytes"] += e["logical_bytes"]
+            if e["reason"] != "prefetch":
+                return
             page, key = e["page"], e["key"]
             if page in self.live or key in self.pages:
                 raise ValueError("Prefetch overlaps a live L1 replica")
-            elapsed = e["elapsed_ms"]
+            # A synchronous promotion may only have a completion timestamp.
+            elapsed = e.get("elapsed_ms", 0) if elided else e["elapsed_ms"]
             if not math.isfinite(elapsed) or elapsed < 0:
                 raise ValueError("Invalid prefetch duration")
             self.starts.append(e["time"] - elapsed / 1000)
@@ -63,6 +81,9 @@ class Prefetch:
             self.pages[key] = page
             self.counts["prefetched"] += 1
             self.counts["prefetch_bytes"] += e["bytes"]
+            if elided:
+                self.counts["prefetch_elided_pages"] += 1
+                self.counts["prefetch_saved_bytes"] += e["logical_bytes"]
         elif kind == "cache_ref":
             # The physical allocation version here is NOT the replica
             # version on cache_evict. Keep pin order within each request.

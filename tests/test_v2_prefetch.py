@@ -52,6 +52,25 @@ class PrefetchTests(unittest.TestCase):
                   lookup("b"), ref("release"), ref("release", rid="b"), evict())
         self.assertEqual((c["prefetched"], c["confirmed_lookup"], c["lookup_pages"]), (1, 1, 2))
         self.assertEqual((c["unresolved"], c["evicted_unconfirmed"]), (0, 0))
+        self.assertEqual((c["prefetch_bytes"], c["prefetch_elided_pages"], c["prefetch_saved_bytes"]),
+                         (10, 0, 0))
+
+    def test_elided_repromotion_keeps_logical_lifecycle_and_physical_traffic_separate(self):
+        restored = dict(move(), bytes=0, logical_bytes=10, copy_elided=True)
+        del restored["elapsed_ms"]
+        c = count(move(), evict(), restored, ref("hit"), lookup(), ref("release"), evict(),
+                  restored, evict(), restored, dict(restored, role="P"), dict(restored, reason="demand"))
+        self.assertEqual((c["prefetched"], c["confirmed_lookup"], c["unresolved"]), (4, 1, 1))
+        self.assertEqual((c["evicted_unconfirmed"], c["evicted_capacity_unconfirmed"]), (2, 2))
+        self.assertEqual((c["prefetch_bytes"], c["prefetch_elided_pages"], c["prefetch_saved_bytes"]),
+                         (10, 3, 30))
+        self.assertEqual((c["promotion_pages"], c["promotion_elided_pages"]), (5, 4))
+        self.assertEqual((c["promotion_bytes"], c["promotion_saved_bytes"]), (10, 40))
+        with self.assertRaisesRegex(ValueError, "physical"):
+            count(dict(move(reason="demand"), bytes=0))
+        for invalid in (dict(restored, bytes=10), dict(restored, logical_bytes=0)):
+            with self.assertRaisesRegex(ValueError, "copy-elided"):
+                count(invalid)
 
     def test_recovery_success_needs_a_live_hit(self):
         c = count(move(), ref("hit"), ref("release"), evict(), move("new"),
