@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from pd.agentic import digest, encode, token_digest
+from scripts.compare_v2_reuse import analyze as reuse_report
 from scripts.compare_v2_trials import compare, main
 from scripts.run_v2_matrix import jobs, location, read
 
@@ -125,3 +126,36 @@ class TrialTests(unittest.TestCase):
             file.write_bytes(encode({**read(file), key: value}))
             with self.subTest(change=key), self.assertRaises(ValueError):
                 compare(self.before, path, "gpu")
+
+    def test_reuse_order_and_repeat_greedy_control(self):
+        block = []
+        for i, flag in enumerate((1, 0, 0, 1)):
+            root = self.root / str(i)
+            block.append(root)
+            settings = dict(reuse_evicted_pages=flag)
+            token = 3 if i == 2 else 1
+            path = make_matrix(root, self.suites, service=settings, output=token, duration=2 - flag)
+            matrix = dict(read(root / "matrix.json"), settings=settings)
+            (root / "matrix.json").write_bytes(encode(matrix))
+            state = read(path / "run.json")
+            state.update(next(jobs(matrix)), start_unix_ns=2*i, end_unix_ns=2*i+1)
+            (path / "run.json").write_bytes(encode(state))
+            summary = read(path / "results.summary.json")
+            summary["config"]["save_token_ids"] = True
+            (path / "results.summary.json").write_bytes(encode(summary))
+            row = dict(read(path / "results.jsonl"), depends_on=[])
+            (path / "results.jsonl").write_bytes(encode(row))
+            (path / "after_metrics.json").write_bytes(encode(dict(inflight_requests=0, workers={})))
+            extra = [dict(kind="reserve_decision", matched=256, page_bytes=16),
+                     dict(kind="state", state="commit"),
+                     dict(kind="token", index=0, token_id=token), dict(kind="token", index=1, token_id=2)]
+            with (path / "events.jsonl").open("ab") as f:
+                for event in extra:
+                    f.write(b"\n" + encode(dict(event, role="D", rid="r")))
+        v = reuse_report([block], versions=["C"])["versions"]["C"]
+        self.assertEqual(v["greedy_matches"], dict(requests_per_position=1, first=1, reverse=0,
+                                                   off_repeat=0, on_repeat=1))
+        self.assertEqual(v["metrics"]["output_tokens_per_s"]["paired_pct"], 100)
+        self.assertEqual(v["metrics"]["itl_p50_ms"]["n"], 1)
+        with self.assertRaisesRegex(ValueError, "chronological"):
+            reuse_report([block[::-1]], versions=["C"])

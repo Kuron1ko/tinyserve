@@ -105,6 +105,17 @@ def client(rid):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_ttft_tail_interpolates_the_client_endpoints_not_the_phase_quantiles(self):
+        ids = [str(i) for i in range(57)]
+        clients = {rid: dict(client(rid), token_times_s=[10 + i]) for i, rid in enumerate(ids)}
+        events = [e for rid in ids for e in flow(rid, staged=rid != "56")]
+        tail = analyze(events, clients)["ttft_tail"]
+        self.assertEqual([(r["client_id"], r["weight"]) for r in tail["endpoints"]],
+                         [("55", .56), ("56", .44)])
+        self.assertAlmostEqual(tail["p99_ms"], 65440)
+        self.assertAlmostEqual(tail["phases_ms"]["promotion_wait"], 1120)
+        self.assertAlmostEqual(sum(tail["phases_ms"].values()), 65440)
+
     def test_only_staged_rows_contribute_to_wait_and_completion(self):
         # Prefill and reservation overlap. Two staged jobs share a wait window.
         events = flow() + flow("b", False, 1.5) + flow("c")
@@ -127,6 +138,8 @@ class PhaseTests(unittest.TestCase):
         clients = {"a": client("a")}
         result = analyze(rows, clients)
         self.assertIsNone(result["phases_ms"]["promotion_wait"]["mean"])
+        self.assertEqual(result["ttft_tail"]["phases_ms"]["promotion_wait"], 0)
+        self.assertEqual(len(result["ttft_tail"]["endpoints"]), 1)
         for trace in (rows[:-1], rows + [event("reset")], rows + [event("token", index=0)],
                       flow(prefill=10), [r for r in flow() if r["kind"] != "occupancy"]):
             with self.assertRaises(ValueError):

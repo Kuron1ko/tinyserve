@@ -145,6 +145,23 @@ def describe(values):
     return dict(quantiles(xs), mean=fmean(xs) if xs else None, max=max(xs, default=None))
 
 
+def ttft_tail(rows):
+    """Attribute the client quantile to the same interpolated requests, including direct landings."""
+    ordered = sorted(rows, key=lambda r: (r["ttft_ms"], r["client_id"]))
+    lo, rem = divmod(99 * (len(ordered) - 1), 100)
+    endpoints = [(ordered[lo], (100 - rem) / 100)]
+    if rem:
+        endpoints.append((ordered[lo + 1], rem / 100))
+    p99 = sum(w * r["ttft_ms"] for r, w in endpoints)
+    phases = {k: sum(w * r["phases_ms"][k] for r, w in endpoints) for k in PHASES}
+    # Client and server clocks need not be aligned. This residual also
+    # includes work outside the server's request -> first D token span.
+    phases["client_residual"] = p99 - sum(phases.values())
+    return dict(p99_ms=p99, phases_ms=phases,
+                endpoints=[dict(client_id=r["client_id"], weight=w, ttft_ms=r["ttft_ms"])
+                           for r, w in endpoints])
+
+
 def analyze(events, clients):
     """Use the original request wire only. Rebuilds must not extend TTFT."""
     if not clients:
@@ -218,7 +235,7 @@ def analyze(events, clients):
     # from the direct path into the queueing or copy distributions.
     phases = {k: describe(r["phases_ms"][k] for r in rows if r["cpu_pages"] or
                           k not in ("promotion_wait", "promotion_to_commit")) for k in PHASES}
-    return dict(counts=dict(counts), phases_ms=phases, requests=rows)
+    return dict(counts=dict(counts), phases_ms=phases, requests=rows, ttft_tail=ttft_tail(rows))
 
 
 def build(roots, versions=None, suites=None, seeds=None):
@@ -266,6 +283,7 @@ def main():
     payload = dict(unit="D L2->L1 prefetch completion, confirmed at most once",
                    unresolved="Resident and unconfirmed at trace end, not a known loss",
                    phases_ms="Server events. Promotion phases only for CPU landings. Not DMA busy time.",
+                   ttft_tail="Phases of the client P99 endpoints, weighted by their interpolation weights.",
                    roots=build(args.roots, args.versions, args.suites, args.seeds))
     result = json.dumps(payload, indent=2, allow_nan=False)
     if args.output:
