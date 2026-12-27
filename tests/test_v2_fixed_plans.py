@@ -34,6 +34,19 @@ class FixedPlansTests(unittest.TestCase):
                      "--out", str(self.out)]
 
     @patch("builtins.print")
+    def test_isolated_io_switch(self, _):
+        original = plans(self.design, self.source.as_posix())
+        flag = "prefill_history_progress"
+        main(self.args + ["--io-switch", flag])
+        for key, control in original.items():
+            changed = read(self.out / key)
+            self.assertEqual(changed["settings"].pop(flag), 1)
+            self.assertEqual(changed, control)
+        active = dict(self.design, settings={"reuse_evicted_pages": 1})
+        with self.assertRaisesRegex(ValueError, "control matrix"):
+            plans(active, str(self.source), flag)
+
+    @patch("builtins.print")
     def test_rounds_rotate_reverse_and_pass_identical_due_time_source(self, _):
         main(self.args)
         self.assertEqual({p.name for p in self.out.iterdir()}, {"fixedAll01.json", "fixedAll23.json"})

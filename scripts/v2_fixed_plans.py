@@ -16,8 +16,10 @@ from bench_agentic import fixed_plan
 from pd.agentic import encode
 from scripts.run_v2_matrix import jobs, read
 
+IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
 
-def plans(matrix, fixed_arrivals):
+
+def plans(matrix, fixed_arrivals, io_switch=None):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -25,6 +27,12 @@ def plans(matrix, fixed_arrivals):
             or 0 not in suites[0]["seeds"] or "fixed_arrivals" in suites[0]):
         raise ValueError("Expected the original five-version GPU matrix on port 21301 with seed 0")
     suite = suites[0]
+    if io_switch is not None:
+        settings = matrix.get("settings", {})
+        if (io_switch not in IO_SWITCHES or any(settings.get(k, 0) for k in IO_SWITCHES)
+                or any(k in suite.get("settings", {}) for k in IO_SWITCHES)):
+            raise ValueError("Start from a control matrix with both I/O switches disabled")
+        matrix = dict(matrix, settings={**settings, io_switch: 1})
     source = Path(fixed_arrivals)
     if not source.is_file() or not source.stat().st_size:
         raise ValueError(f"Missing or empty fixed-arrival source: {source}")
@@ -59,9 +67,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--fixed-arrivals", required=True, help="Closed-loop results.jsonl with its summary")
+    parser.add_argument("--io-switch", choices=IO_SWITCHES, help="Enable one implementation switch for all rounds")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    designs = plans(read(args.matrix), args.fixed_arrivals)
+    designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}
     for name, design in designs.items():

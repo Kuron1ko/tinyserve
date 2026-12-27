@@ -20,8 +20,7 @@ from scripts.analyze_v2_prefetch import Prefetch
 from scripts.compare_v2_fixed import CORE, DEFAULT, build as fixed
 from scripts.compare_v2_latency import aggregate
 from scripts.run_v2_matrix import next_attempt, read
-
-SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
+from scripts.v2_fixed_plans import IO_SWITCHES
 
 
 def history(events, allow_elision):
@@ -71,7 +70,7 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     if not previous_end <= run["start_unix_ns"] < run["end_unix_ns"]:
         raise ValueError("Actual execution order does not match fixed matrix")
     cfg = read(folder / "reset.json")["config"]
-    if switch not in SWITCHES:
+    if switch not in IO_SWITCHES:
         raise ValueError("Unexpected implementation switch")
     # Pre-progress archives have no such field and always ran the outer poll.
     cfg.setdefault("prefill_history_progress", 0)
@@ -129,7 +128,7 @@ def build(off, on, source, switch="reuse_evicted_pages"):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--switch", choices=SWITCHES, required=True)
+    parser.add_argument("--switch", choices=IO_SWITCHES, required=True)
     for side in ("off", "on"):
         parser.add_argument("--" + side, type=Path, nargs=2, required=True)
     parser.add_argument("--source", type=Path, required=True)

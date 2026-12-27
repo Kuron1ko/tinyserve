@@ -33,6 +33,9 @@ class CacheWorker:
 
     def new_cache(self):
         c = self.cfg
+        for hook in getattr(self, "_progress_hooks", ()):
+            hook.remove()
+        self._progress_hooks = []
         self.block = c.block_size
         self.kv = self.engine.kv = RadixKV(
             self.caches, role=self.role, namespace=f"{c.model}/{self.geometry}/{self.caches[0].dtype}",
@@ -44,8 +47,19 @@ class CacheWorker:
             page_copier=getattr(self, "page_copier", None),
             retain_warm_pages=bool(c.retain_warm_pages),
             history_batch_pages=c.history_batch_pages if self.rank and c.variant != "A" else 1,
+            prefill_history_progress=bool(not self.rank and c.variant != "A" and c.prefill_history_progress),
             reuse_evicted_pages=bool(self.rank and c.reuse_evicted_pages and c.variant != "A"),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
+        if self.kv.prefill_history_progress:
+            # Only the eager P model runs these hooks. Keep ownership on the
+            # same thread as admit(), and detach before every experiment reset.
+            cache = self.kv
+
+            def progress(module, inputs, output):
+                cache.progress_writeback()
+
+            for layer in self.engine.runner.model.layers[3::4]:
+                self._progress_hooks.append(layer.register_forward_hook(progress))
         if self.rank and c.async_history and c.variant != "A":
             self.kv.transfers.start_dispatch()
         if c.history_warmup_pages:
@@ -75,6 +89,8 @@ class CacheWorker:
 
     def close(self):
         try:
+            for hook in getattr(self, "_progress_hooks", ()):
+                hook.remove()
             self.kv.transfers.close_dispatch()
         finally:
             super().close()

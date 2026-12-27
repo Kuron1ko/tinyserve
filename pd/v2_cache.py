@@ -91,6 +91,7 @@ class _Lease:
     levels: list = field(default_factory=list)
     published: int = 0
     scheduled: int = 0
+    last_forward: object | None = None  # P only, also covers reads of a reused prefix
 
 
 @dataclass(eq=False)
@@ -106,7 +107,7 @@ class RadixKV:
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
                  reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False,
-                 history_batch_pages=1, l2_recency=False, l2_lru=False):
+                 history_batch_pages=1, l2_recency=False, l2_lru=False, prefill_history_progress=False):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -120,6 +121,9 @@ class RadixKV:
             raise ValueError("history_batch_pages must be a positive integer")
         self.history_batch_pages = history_batch_pages if role == "D" else 1
         self.role, self.history, self.weighted = role, history, weighted
+        if prefill_history_progress and (role != "P" or not history):
+            raise ValueError("Prefill history progress requires a layered P cache")
+        self.prefill_history_progress = prefill_history_progress
         if type(l2_lru) is not bool:
             raise ValueError("l2_lru must be a boolean")
         if l2_lru and l2_recency:
@@ -574,7 +578,14 @@ class RadixKV:
             copy_start = self._clock()
             if size == 1:
                 node = batch[0][0]
-                fence = self.transfers.submit_history(node.gpu, node.host, to_host=out)
+                if out and self.prefill_history_progress:
+                    # P publishes only after its producer fence. A restored page
+                    # becomes eligible only after its scatter fence. This idle
+                    # leaf is immutable, so unrelated forward work queued since
+                    # publication need not precede its writeback.
+                    fence = self.transfers.copy(node.gpu, node.host, to_host=True, producer_ready=True)
+                else:
+                    fence = self.transfers.submit_history(node.gpu, node.host, to_host=out)
             else:
                 pages = tuple(node.gpu for node, _, _ in batch)
                 hosts = tuple(node.host for node, _, _ in batch)
@@ -689,14 +700,32 @@ class RadixKV:
             self._lease_epoch += 1
         return completed
 
+    def progress_writeback(self):
+        """Advance an existing GPU drain on the P controller, without waiting.
+
+        Only the outer scheduling loop starts a drain. During a forward all
+        current batch pages remain pinned, including partial prompt pages.
+        """
+        if not (self.prefill_history_progress and self._drain[1] and self._outgoing):
+            return
+        self._totals["prefill_progress_polls"] += 1
+        before = self._totals["writeback_bytes"]
+        self._complete_io()
+        written = (self._totals["writeback_bytes"] - before) // self.page_bytes
+        if written:
+            self._totals["prefill_progress_pages"] += written
+            self._drain_gpu()
+
+    def _drain_gpu(self):
+        if self._drain[1] and self.reclaim(self.total - self.gpu.stop, "watermark"):
+            self._drain[1] = False
+
     def poll(self):
         completed = self._complete_io()
         if self.history:
             if self.total - self.num_free >= self.gpu.start:
                 self._drain[1] = True
-            if self._drain[1]:
-                if self.reclaim(self.total - self.gpu.stop, "watermark"):
-                    self._drain[1] = False
+            self._drain_gpu()
             if self.cpu.capacity and self._host.used >= self.cpu.start:
                 self._drain[2] = True
             while self._drain[2] and self._host.used > self.cpu.stop:
@@ -883,12 +912,18 @@ class RadixKV:
         A simultaneous writer of an already cached prefix keeps its private
         allocation until release. Never retarget a running kernel's page table.
         """
+        if self.prefill_history_progress and event is None:
+            raise ValueError("Prefill history progress requires a producer fence")
         if not 0 <= valid_tokens <= min(len(req.token_ids), len(req.block_ids) * self.block_size):
             raise ValueError("Publication exceeds tokens or allocated pages")
         count = valid_tokens // self.block_size
         lease = getattr(req, "_v2_lease", None)
         if lease is None:
             lease = req._v2_lease = _Lease(session=getattr(req, "_v2_session", ""))
+        if self.prefill_history_progress:
+            # P forwards use one ordered compute stream. The latest event
+            # covers older reads even when this chunk completed no new page.
+            lease.last_forward = event
         start = lease.scheduled
         if count <= start:
             return
@@ -949,6 +984,10 @@ class RadixKV:
         pages = req.block_ids[keep_pages:]
         del req.block_ids[keep_pages:]
         if lease is not None:
+            if lease.last_forward is not None and pages and not lease.last_forward.query():
+                # Cancellation can release existing hits and partial pages
+                # before their last reader finishes. Fence these like new KV.
+                self._watch(lease.last_forward, pages.copy(), None)
             if lease.waiting is not None:
                 pages.extend(lease.waiting)
             req._v2_session = lease.session
@@ -957,7 +996,7 @@ class RadixKV:
             if keep_pages:
                 count = min(keep_pages, lease.published)
                 req._v2_lease = _Lease(session=lease.session, keys=lease.keys[:keep_pages],
-                                       published=count, scheduled=count)
+                                       published=count, scheduled=count, last_forward=lease.last_forward)
             elif lease.session and not discard and lease.published:
                 history = self._sessions[lease.session]
                 if getattr(req, "_v2_observed", None) == (lease.session, history.intervals):
@@ -984,6 +1023,6 @@ class RadixKV:
             **{f"kv_{k}": self._totals[k] for k in (
                 "l1_hits", "l2_hits", "l1_evictions", "l2_evictions", "writeback_bytes",
                 "promotion_bytes", "promotion_elided_bytes", "host_saturated",
-                "history_copy_tasks", "history_copy_pages"
+                "history_copy_tasks", "history_copy_pages", "prefill_progress_polls", "prefill_progress_pages"
             )},
         }
