@@ -67,6 +67,7 @@ class PDConfig:
     retain_warm_pages: int = 0  # Reuse idle history buffers inside the shared host budget
     reuse_evicted_pages: int = 0  # D-only validated reuse of an untouched physical slot
     prefill_history_progress: int = 0  # P: progress an active writeback drain during eager forward
+    reuse_staged_prefix: int = 0  # D: reuse a validated prefix when promoting staged KV
     reuse_staging_refusal: int = 0
     overlap_schedule: int = 0  # V2 D controller overlaps scheduling with graph execution
     history_batch_pages: int = 1  # Maximum D history pages per transfer task
@@ -105,7 +106,7 @@ class PDConfig:
         if type(self.history_warmup_pages) is not int or not 0 <= self.history_warmup_pages <= self.cpu_pages:
             raise ValueError("history_warmup_pages must fit the CPU page budget")
         for name in ("async_history", "retain_warm_pages", "reuse_evicted_pages", "overlap_schedule",
-                     "prefill_history_progress"):
+                     "prefill_history_progress", "reuse_staged_prefix"):
             flag = getattr(self, name)
             if type(flag) is not int or flag not in (0, 1) or flag and self.variant == "V1":
                 raise ValueError(f"{name} must be 0 or 1 and requires V2")

@@ -231,6 +231,19 @@ class PageTransfers:
             self._copy_page(page, host, to_host=to_host, stream=stream)
             return stream.record_event() if stream is not None else Done()
 
+    @torch.inference_mode()
+    def restore_prefix(self, pages, pins, *, stream):
+        """Upload retained L2 pages on the caller's active import stream.
+
+        All copies precede the staged suffix and its single completion
+        event. The controller keeps the pins and destinations until then.
+        """
+        if len(pages) != len(pins) or len(set(pages)) != len(pages) or any(
+                p <= 0 or p >= self.caches[0].shape[1] for p in pages):
+            raise ValueError("Invalid staged history destinations")
+        for page, pin in zip(pages, pins):
+            self._copy_page(page, pin.host, to_host=False, stream=stream)
+
     def _copy_page(self, page, host, *, to_host, stream):
         if self.copier is not None:
             # A stream handle may be recycled across workers. Two callers

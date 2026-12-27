@@ -32,7 +32,7 @@ class _Node:
     gpu: int = 0                 # 0 is the runner's reserved null block
     host: object | None = None
     moving: str = ""             # "in": GPU invalid, "out": CPU invalid
-    pins: int = 0                # host snapshots retained by the D scheduler
+    pins: int = 0                # retained D snapshots and read-only staging prefixes
     replicas: dict = field(default_factory=dict)
     # Last proven identical L1/L2 pair: physical page, allocation generation,
     # and the host replica version. This is neither a lease nor a directory hit.
@@ -92,6 +92,7 @@ class _Lease:
     published: int = 0
     scheduled: int = 0
     last_forward: object | None = None  # P only, also covers reads of a reused prefix
+    lookup_limit: int | None = None    # whole pages allowed by an explicit lookup bound
 
 
 @dataclass(eq=False)
@@ -99,6 +100,19 @@ class _HostPin:
     owner: object
     node: _Node
     reads: list = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class _StagePin:
+    node: _Node | None
+    version: int
+
+    @property
+    def host(self):
+        n = self.node
+        if n is None or n.host is None or n.replicas.get(2) != self.version or n.moving == "out":
+            raise ValueError("Inactive staging prefix pin")
+        return n.host
 
 
 class RadixKV:
@@ -141,6 +155,7 @@ class RadixKV:
         # only otherwise free slots in the shared host budget.
         self._host_pool = [] if retain_warm_pages else None
         self._stage_leases = {}
+        self._stage_prefix_pins = set()
         self._stage_pages = 0
         self._free = deque(range(1, self.total + 1))
         self.ref_cnt = [0] * (self.total + 1)
@@ -173,6 +188,10 @@ class RadixKV:
         for pages, _ in self._stage_leases.values():
             pages.clear()
         self._stage_leases.clear()
+        for pin in self._stage_prefix_pins:
+            pin.node.pins -= 1
+            pin.node = None
+        self._stage_prefix_pins.clear()
         self._host.release(self._stage_pages, external=True)
         self._stage_pages = 0
         nodes = [self._root]
@@ -453,6 +472,62 @@ class RadixKV:
         if n > self._host.external - self._stage_pages:
             raise ValueError("Host page accounting underflow")
         self._host.release(n, external=True)
+
+    def pin_stage_prefix(self, req):
+        """Retain D's next contiguous, published L2 pages without promoting.
+
+        The controller calls this after selecting CPU staging, before claiming
+        fresh buffers for the remaining suffix. Only the suffix consumes new
+        host capacity. No session or LRU updates occur during this probe.
+        """
+        if self.role != "D":
+            raise ValueError("Staging prefixes require a Decode cache")
+        lease = getattr(req, "_v2_lease", None)
+        if lease is not None and lease.waiting is not None:
+            raise ValueError("Prefix lookup is still in progress")
+        start = len(req.block_ids)
+        count = self._limit(req, None)
+        if lease is not None and lease.lookup_limit is not None:
+            count = min(count, lease.lookup_limit)
+        if not self._host.history or start >= count:
+            return ()
+        node, pins = self._root, []
+        for i, tokens in enumerate(self._pieces(req, 0, count)):
+            node = node.children.get(tokens)
+            if node is None:
+                break
+            if i < start:
+                page = req.block_ids[i]
+                if not page or node.gpu != page or not self.ref_cnt[page] or node.moving == "in":
+                    return ()
+                continue
+            # An H2D promotion reads immutable L2, whereas D2H is still
+            # producing that replica. Never bridge a hole with a later hit.
+            if node.host is None or node.moving == "out" or 2 not in node.replicas:
+                break
+            pins.append(_StagePin(node, node.replicas[2]))
+        for pin in pins:
+            self._stage_prefix_pins.add(pin)
+            pin.node.pins += 1
+        try:
+            for pin in pins:
+                self._refresh(pin.node)
+        except Exception:
+            self.release_stage_prefix(pins)
+            raise
+        return tuple(pins)
+
+    def release_stage_prefix(self, pins):
+        """Called after the final H2D fence, or before any copy on cancellation."""
+        pins = tuple(pins)
+        if (any(not isinstance(pin, _StagePin) or pin not in self._stage_prefix_pins for pin in pins)
+                or len(set(pins)) != len(pins)):
+            raise ValueError("Invalid staging prefix pins")
+        for pin in pins:
+            self._stage_prefix_pins.remove(pin)
+            node, pin.node = pin.node, None
+            node.pins -= 1
+            self._refresh(node)
 
     def claim_stage(self, n):
         """Borrow n whole CPU pages, or return None without a partial grant.
@@ -793,7 +868,7 @@ class RadixKV:
         count = self._limit(req, limit)
         lease = getattr(req, "_v2_lease", None)
         if lease is None or lease.waiting is None:
-            lease = req._v2_lease = _Lease(session=session, waiting=[])
+            lease = req._v2_lease = _Lease(session=session, waiting=[], lookup_limit=count)
             end = max(count, req.prompt_len // self.block_size)
             # Only the chained metadata is invariant across a deferred grant.
             # Rewalk the actual radix tree and check the full token values on
@@ -830,18 +905,29 @@ class RadixKV:
             return lease.levels.count(1), lease.levels.count(2)
         return self.confirm(req, count)
 
-    def confirm(self, req, count=None):
+    def confirm(self, req, count=None, *, staged=0):
         """Account a provisional prefix only when it becomes a usable grant."""
         lease = req._v2_lease
-        req._v2_lookup_keys = None
         if count is None:
             count = self._limit(req, None)
-        l1, l2 = lease.levels.count(1), lease.levels.count(2)
+        if type(staged) is not int or staged < 0:
+            raise ValueError("Expected a nonnegative number of staged pages")
+        levels, extra = lease.levels, {}
+        if staged:
+            limit = min(count, self._limit(req, None))
+            if lease.lookup_limit is not None:
+                limit = min(limit, lease.lookup_limit)
+            if self.role != "D" or lease.waiting is not None or len(levels) + staged > limit:
+                raise ValueError("Staged prefix exceeds the Decode lookup limit")
+            levels = levels + [2] * staged
+            extra = dict(staged_l2_pages=staged)
+        req._v2_lookup_keys = None
+        l1, l2 = levels.count(1), levels.count(2)
         self._totals["l1_hits"] += l1
         self._totals["l2_hits"] += l2
         self._log("cache_lookup", rid=req.request_id, session=lease.session,
-                  l1_pages=l1, l2_pages=l2, keys=lease.keys.copy(), levels=lease.levels,
-                  matched_tokens=(l1+l2) * self.block_size, limit=count, reason="demand")
+                  l1_pages=l1, l2_pages=l2, keys=lease.keys.copy(), levels=levels,
+                  matched_tokens=(l1+l2) * self.block_size, limit=count, reason="demand", **extra)
         return l1, l2
 
     def abort_lookup(self, req):

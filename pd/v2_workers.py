@@ -331,15 +331,8 @@ class V2Decode(CacheWorker, DecodeWorker):
                     job["guard_refusal"] = kv.admission_epoch, pages
                     return False
                 return self.defer(job)
-            if self.cfg.retain_warm_pages:
-                buffers = kv.claim_stage(missing)
-                if buffers is None:
-                    return self.defer(job)
-                job.update(stage_buffers=buffers, stage_base=matched // self.block)
-            elif not kv.claim_host(missing):
+            if not self.claim_staging(job, missing):
                 return self.defer(job)
-            job["cpu_pages"] = missing
-            self.event("stage_pages", rid, delta=missing)
         elif layer is None or free <= x or not kv.ensure(req, job["target"]):
             self.defer(job)
             if layer is None and locked and not restored and self.cfg.variant in ("A", "B0"):
@@ -351,16 +344,50 @@ class V2Decode(CacheWorker, DecodeWorker):
             return False
         else:
             self.occupancy(job, x - restored, "reserve")
-        kv.confirm(req)
+        reused = len(job.get("stage_prefix", ()))
+        if reused:
+            kv.confirm(req, staged=reused)
+            matched += reused * self.block
+        else:
+            kv.confirm(req)
         self.init_wire(job, matched, req.prompt_len, layer)
         self.event("reserve_decision", rid, layer=layer, free_pages=free, x=x, locked_pages=locked,
-                   restored_pages=restored, matched=matched, cpu_pages=job["cpu_pages"],
+                   restored_pages=restored, matched=matched, cpu_pages=job["cpu_pages"]-reused,
+                   staged_l2_pages=reused,
                    headroom_tokens=job["headroom"], pressure_factor=self.cfg.pressure_factor,
                    page_bytes=self.page_bytes)
         self.outgoing.put(dict(kind="grant", rid=rid, blocks=x, matched=matched, layer=layer))
         self.state(rid, "reserved", blocks=x, matched=matched)
         self.elapsed(rid, start, "reserve")
         return True
+
+    def claim_staging(self, job, missing):
+        """Keep CPU placement and the GPU guard independent of wire savings."""
+        req, kv = job["req"], self.kv
+        enabled = self.cfg.reuse_staged_prefix and self.cfg.variant in ("B", "C", "D")
+        prefix = kv.pin_stage_prefix(req) if enabled else ()
+        try:
+            count = missing - len(prefix)
+            if count:
+                if self.cfg.retain_warm_pages:
+                    buffers = kv.claim_stage(count)
+                    if buffers is None:
+                        return False
+                    job.update(stage_buffers=buffers, stage_base=len(req.block_ids)+len(prefix))
+                elif not kv.claim_host(count):
+                    return False
+            # cpu_pages is the entire pending promotion. Only the wire
+            # suffix borrows new host buffers. A full hit still waits for
+            # final and promotion, including when no chunks cross the wire.
+            job["cpu_pages"] = missing
+            if prefix:
+                job["stage_prefix"] = prefix
+            if count:
+                self.event("stage_pages", req.request_id, delta=count)
+            return True
+        finally:
+            if prefix and "stage_prefix" not in job:
+                kv.release_stage_prefix(prefix)
 
     def defer(self, job):
         if job["req"].block_ids:
@@ -528,6 +555,14 @@ class V2Decode(CacheWorker, DecodeWorker):
         job["phase"] = "promoting"
         job["copy_start"] = time.monotonic()
         with torch.cuda.stream(self.import_stream):
+            prefix = job.get("stage_prefix")
+            if prefix:
+                # These are whole history pages, not slices of a wire
+                # tensor. Put them after the original resident prefix.
+                # target can include headroom beyond the prompt.
+                start = ceil(req.prompt_len / self.block) - job["cpu_pages"]
+                self.transfers.restore_prefix(req.block_ids[start:start+len(prefix)], prefix,
+                                              stream=self.import_stream)
             for pos, host in job["staging"]:
                 self.unpack(req, pos, self.stage_in(host))
             job["pending_copy"] = self.import_stream.record_event()
@@ -536,12 +571,17 @@ class V2Decode(CacheWorker, DecodeWorker):
 
     def free_stage(self, job):
         if job["cpu_pages"]:
-            self.event("stage_pages", job["req"].request_id, delta=-job["cpu_pages"])
+            prefix = job.pop("stage_prefix", ())
+            count = job["cpu_pages"] - len(prefix)
+            if prefix:
+                self.kv.release_stage_prefix(prefix)
+            if count:
+                self.event("stage_pages", job["req"].request_id, delta=-count)
             job["staging"].clear()
             if "stage_buffers" in job:
                 self.kv.release_stage(job.pop("stage_buffers"))
-            else:
-                self.kv.release_host(job["cpu_pages"])
+            elif count:
+                self.kv.release_host(count)
             job["cpu_pages"] = 0
 
     def stall(self, action, rid):
