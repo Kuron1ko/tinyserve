@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import call, patch
 
 import torch
 
@@ -46,6 +47,31 @@ class CacheTest(unittest.TestCase):
 
     def _events(self, kind):
         return [e for e in self.events if e["kind"] == kind]
+
+    def test_refresh_once_per_node_and_expose_parent_on_each_tier(self):
+        kv = self.make(cpu_pages=8, weighted=True)
+        a = req(tokens=(1, 2, 3, 4))
+        first, last = self.write(kv, a)
+        parent, leaf = kv._owner[first], kv._owner[last]
+        kv.free_request(a)
+        for _ in range(2):
+            kv.reclaim(kv.total)
+            kv.poll()
+        self.assertEqual(kv.prefetch([a], 1), 2)
+        kv.poll()
+        self.assertEqual(kv._leaves, {1: {leaf}, 2: {leaf}})
+
+        with patch.object(kv, "_refresh", wraps=kv._refresh) as refresh:
+            kv._evict(leaf, 1, "capacity")
+            self.assertEqual(refresh.call_args_list, [call(leaf), call(parent)])
+            self.assertIs(parent.children[leaf.tokens], leaf)
+            self.assertEqual(kv._leaves, {1: {parent}, 2: {leaf}})
+
+            refresh.reset_mock()
+            kv._evict(leaf, 2, "capacity")
+            self.assertEqual(refresh.call_args_list, [call(leaf), call(parent), call(kv._root)])
+            self.assertFalse(parent.children)
+            self.assertEqual(kv._leaves, {1: {parent}, 2: {parent}})
 
     def test_provisional_retry_only_caches_exact_input_hashes(self):
         kv = self.make(reuse_lookup_keys=True)

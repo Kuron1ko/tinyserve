@@ -276,11 +276,13 @@ class RadixKV:
                 leaves.discard(node)
 
     def _changed(self, node):
+        initial = node
         self._refresh(node)
         while node is not self._root and not node.gpu and node.host is None and not node.children:
             del node.parent.children[node.tokens]
             node = node.parent
-        self._refresh(node)
+        if node is not initial:
+            self._refresh(node)
         self._refresh(node.parent)
 
     def _pin(self, req, page, action):
