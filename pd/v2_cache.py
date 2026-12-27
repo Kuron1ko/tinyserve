@@ -94,7 +94,7 @@ class RadixKV:
                  gpu_high=.95, gpu_low=.8, cpu_high=.95, cpu_low=.8,
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
-                 reuse_lookup_keys=False):
+                 reuse_lookup_keys=False, retain_warm_pages=False):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -111,6 +111,11 @@ class RadixKV:
         self.cpu = Watermarks(cpu_pages, cpu_high, cpu_low)
         self.ssd = Watermarks(0, ssd_high, ssd_low)
         self._host = HostBudget(self.cpu)
+        # Idle storage has no Radix identity or lease. These tensors occupy
+        # only otherwise free slots in the shared host budget.
+        self._host_pool = [] if retain_warm_pages else None
+        self._stage_leases = {}
+        self._stage_pages = 0
         self._free = deque(range(1, self.total + 1))
         self.ref_cnt = [0] * (self.total + 1)
         self.versions = self.ref_cnt.copy()
@@ -137,6 +142,13 @@ class RadixKV:
         callbacks on this retired tree may run or emit locations for the next run.
         """
         self._jobs.clear()
+        if self._host_pool is not None:
+            self._host_pool.clear()
+        for pages, _ in self._stage_leases.values():
+            pages.clear()
+        self._stage_leases.clear()
+        self._host.release(self._stage_pages, external=True)
+        self._stage_pages = 0
         nodes = [self._root]
         while nodes:
             node = nodes.pop()
@@ -146,14 +158,17 @@ class RadixKV:
             node.parent = None
 
     def warm_host(self, count):
-        """Warm only the allocator. No cache entries or reservations are created."""
+        """Warm distinct host slots without creating cache entries or reservations."""
         if count < 0 or count > self.host_free:
             raise ValueError("Warmup exceeds available host budget")
         if not self.history or not count:
             return 0
-        # Hold all allocations together so this exercises distinct slots.
-        buffers = [self.transfers.host_page() for _ in range(count)]
-        return len(buffers)
+        # Keep all allocations live together even in allocator-only mode.
+        existing = len(self._host_pool) if self._host_pool is not None else 0
+        buffers = [self.transfers.host_page() for _ in range(existing, count)]
+        if self._host_pool is not None:
+            self._host_pool.extend(buffers)
+        return count
 
     @property
     def num_free(self):
@@ -319,22 +334,20 @@ class RadixKV:
             node.gpu = 0
             self._free.append(page)
         else:
-            node.host = None
+            # Only an idle L2 leaf can reach this path. Moving pages and
+            # retained snapshots stay ineligible until their fences finish.
             self._host.release(1)
+            if self._host_pool is not None:
+                self._host_pool.append(node.host)
+            node.host = None
         self._changed(node)
 
-    def _room(self, count, reason):
-        """Plan a whole host claim before evicting anything. Snapshot pins,
-        DMA pages and active CPU replicas are never part of this plan.
-        """
-        deficit = count - self.host_free
-        if deficit <= 0:
-            return True
+    def _host_victims(self, deficit):
+        """Plan the whole claim before evicting. Skip pins, DMA and active replicas."""
         if deficit > len(self._idle[2]):
-            return False
+            return None
         if deficit == 1 and self._leaves[2]:
-            self._evict(self._victim(self._leaves[2]), 2, reason)
-            return True
+            return [self._victim(self._leaves[2])]
         leaves = self._leaves[2].copy()
         removed, plan = set(), []
         while len(plan) < deficit and leaves:
@@ -347,17 +360,69 @@ class RadixKV:
                 c.host is None or c in removed for c in parent.children.values()
             ):
                 leaves.add(parent)
-        if len(plan) < deficit:
+        return plan if len(plan) == deficit else None
+
+    def _room(self, count, reason, *, stage=False):
+        deficit = count - self.host_free
+        plan = self._host_victims(deficit) if deficit > 0 else ()
+        if plan is None:
             return False
+        if stage and len(self._host_pool) + len(plan) < count:
+            # Each victim returns one whole tensor. Allocate only the shortfall
+            # in currently free slots, before touching the tree or the budget.
+            try:
+                self.warm_host(count - len(plan))
+            except (MemoryError, RuntimeError):
+                return False
         for node in plan:
             self._evict(node, 2, reason)
         return True
 
     def claim_host(self, n):
-        return self._room(n, "capacity") and self._host.reserve(n, external=True)
+        if not self._room(n, "capacity"):
+            return False
+        if self._host_pool is not None:
+            # Non-pooled callers allocate their own tensors. Return excess
+            # storage to PyTorch before handing the caller its reservation.
+            del self._host_pool[self.host_free - n:]
+        return self._host.reserve(n, external=True)
 
     def release_host(self, n):
+        if n > self._host.external - self._stage_pages:
+            raise ValueError("Host page accounting underflow")
         self._host.release(n, external=True)
+
+    def claim_stage(self, n):
+        """Borrow n whole CPU pages, or return None without a partial grant.
+
+        The list is the lease. Fill its tensors in place and return the same
+        list, in order, after the last upload or cancelled receive completes.
+        """
+        if self._host_pool is None or not self.history:
+            raise RuntimeError("Staging requires history and retained warm pages")
+        if type(n) is not int or n < 0:
+            raise ValueError("Expected a nonnegative staging page count")
+        if not self._room(n, "capacity", stage=True) or not self._host.reserve(n, external=True):
+            return None
+        start = len(self._host_pool) - n
+        pages = self._host_pool[start:]
+        del self._host_pool[start:]
+        # Keep the original owners alive even if a caller mutates its list.
+        self._stage_leases[id(pages)] = pages, tuple(pages)
+        self._stage_pages += n
+        return pages
+
+    def release_stage(self, pages):
+        """Return a completed lease and clear the caller's page references."""
+        lease = self._stage_leases.get(id(pages))
+        if (lease is None or pages is not lease[0] or len(pages) != len(lease[1])
+                or any(a is not b for a, b in zip(pages, lease[1]))):
+            raise ValueError("Invalid staging page lease")
+        del self._stage_leases[id(pages)]
+        self._host.release(len(pages), external=True)
+        self._stage_pages -= len(pages)
+        self._host_pool.extend(pages)
+        pages.clear()
 
     def retain_host(self, page):
         if not self.backed(page):
@@ -403,7 +468,7 @@ class RadixKV:
             host_ms = 0.
             if out:
                 alloc_start = self._clock()
-                node.host = self.transfers.host_page()
+                node.host = self._host_pool.pop() if self._host_pool else self.transfers.host_page()
                 host_ms = (self._clock() - alloc_start) * 1000
                 self._refresh(node.parent)
             copy_start = self._clock()

@@ -63,6 +63,7 @@ class PDConfig:
     cache_event_batch: int = 1  # V2 worker -> runtime IPC, fixed for the service lifetime
     history_warmup_pages: int = 0
     async_history: int = 0  # D-only submission thread for already reserved history pages
+    retain_warm_pages: int = 0  # Reuse idle history buffers inside the shared host budget
     reuse_staging_refusal: int = 0
 
     def __post_init__(self):
@@ -85,9 +86,10 @@ class PDConfig:
             raise ValueError("recovery_slots must be a nonnegative integer")
         if type(self.history_warmup_pages) is not int or not 0 <= self.history_warmup_pages <= self.cpu_pages:
             raise ValueError("history_warmup_pages must fit the CPU page budget")
-        if (type(self.async_history) is not int or self.async_history not in (0, 1)
-                or self.async_history and self.variant == "V1"):
-            raise ValueError("async_history must be 0 or 1 and requires V2")
+        for name in ("async_history", "retain_warm_pages"):
+            flag = getattr(self, name)
+            if type(flag) is not int or flag not in (0, 1) or flag and self.variant == "V1":
+                raise ValueError(f"{name} must be 0 or 1 and requires V2")
         if type(self.reuse_staging_refusal) is not int or self.reuse_staging_refusal not in (0, 1):
             raise ValueError("reuse_staging_refusal must be 0 or 1")
         if self.variant == "V1" and (self.history_warmup_pages or self.reuse_staging_refusal):

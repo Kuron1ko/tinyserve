@@ -33,6 +33,7 @@ class CacheWorker:
             cpu_low=c.cpu_low, cpu_high=c.cpu_high, history=c.variant != "A",
             weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
             page_copier=getattr(self, "page_copier", None),
+            retain_warm_pages=bool(c.retain_warm_pages),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
         if self.rank and c.async_history and c.variant != "A":
             self.kv.transfers.start_dispatch()
@@ -276,7 +277,12 @@ class V2Decode(CacheWorker, DecodeWorker):
                     job["guard_refusal"] = kv.admission_epoch, pages
                     return False
                 return self.defer(job)
-            if not kv.claim_host(missing):
+            if self.cfg.retain_warm_pages:
+                buffers = kv.claim_stage(missing)
+                if buffers is None:
+                    return self.defer(job)
+                job.update(stage_buffers=buffers, stage_base=matched // self.block)
+            elif not kv.claim_host(missing):
                 return self.defer(job)
             job["cpu_pages"] = missing
             self.event("stage_pages", rid, delta=missing)
@@ -342,6 +348,35 @@ class V2Decode(CacheWorker, DecodeWorker):
             self.remove(rid)
             self.state(rid, "cancelled")
 
+    @staticmethod
+    def stage_out(job, pos, payload):
+        buffers = job.get("stage_buffers")
+        if buffers is None:
+            host = torch.empty_like(payload, device="cpu", pin_memory=True)
+            host.copy_(payload, non_blocking=True)
+            return host
+        # Divide the contiguous wire bytes, not the logical page dimension.
+        # That dimension is strided across layers. No transposition or per-layer
+        # copies are needed if promotion reconstructs the exact same wire order.
+        n = payload.shape[2]
+        begin = pos - job["stage_base"]
+        if not 0 <= begin <= len(buffers) - n:
+            raise ValueError("Staging chunk outside reserved suffix")
+        pages = buffers[begin:begin+n]
+        slices = payload.reshape(n, *pages[0].shape).unbind()
+        for host, segment in zip(pages, slices):
+            host.copy_(segment, non_blocking=True)
+        return pages
+
+    def stage_in(self, host):
+        if torch.is_tensor(host):
+            return host.to(self.device, non_blocking=True)
+        wire = torch.empty((len(host), *host[0].shape), dtype=host[0].dtype, device=self.device)
+        for segment, page in zip(wire.unbind(), host):
+            segment.copy_(page, non_blocking=True)
+        layers, kv, *shape = host[0].shape
+        return wire.view(layers, kv, len(host), *shape)
+
     @torch.inference_mode()
     def receive_chunk(self, message):
         meta, payload = message["meta"], message.pop("payload")
@@ -359,16 +394,14 @@ class V2Decode(CacheWorker, DecodeWorker):
         begin = time.monotonic()
         with torch.cuda.stream(self.import_stream):
             if job["cpu_pages"]:
-                host = torch.empty_like(payload, device="cpu", pin_memory=True)
-                host.copy_(payload, non_blocking=True)
-                job["staging"].append((pos, host))
+                job["staging"].append((pos, self.stage_out(job, pos, payload)))
             else:
                 self.unpack(job["req"], pos, payload)
             ready = self.import_stream.record_event()
         job["scheduled_tokens"] += length
         job["scheduled_chunks"] += 1
         job["pending_imports"] += 1
-        self.imports.append((ready, job, meta, payload, begin))
+        self.imports.append((ready, job, meta, payload, begin, time.monotonic()))
 
     def unpack(self, req, pos, payload):
         pages = req.block_ids[pos:pos+payload.shape[2]]
@@ -379,7 +412,7 @@ class V2Decode(CacheWorker, DecodeWorker):
 
     def poll_imports(self):
         while self.imports and self.imports[0][0].query():
-            ready, job, meta, payload, begin = self.imports.popleft()
+            ready, job, meta, payload, begin, submitted = self.imports.popleft()
             rid = job["req"].request_id
             job["pending_imports"] -= 1
             if job["retiring"]:
@@ -392,6 +425,7 @@ class V2Decode(CacheWorker, DecodeWorker):
             job["ready_event"] = ready
             if job["cpu_pages"]:
                 self.event("stage_copy", rid, direction="L1->L2", bytes=payload.numel()*payload.element_size(),
+                           submit_ms=1000*(submitted-begin),
                            elapsed_ms=1000*(time.monotonic()-begin))
             self.state(rid, "received_chunk", chunk_seq=meta["seq"], received_tokens=job["received_tokens"])
             self.outgoing.put(dict(kind="chunk_ack", rid=meta["rid"], seq=meta["seq"]))
@@ -438,16 +472,20 @@ class V2Decode(CacheWorker, DecodeWorker):
         job["copy_start"] = time.monotonic()
         with torch.cuda.stream(self.import_stream):
             for pos, host in job["staging"]:
-                self.unpack(req, pos, host.to(self.device, non_blocking=True))
+                self.unpack(req, pos, self.stage_in(host))
             job["pending_copy"] = self.import_stream.record_event()
+        job["stage_submit_ms"] = 1000*(time.monotonic()-job["copy_start"])
         return True
 
     def free_stage(self, job):
         if job["cpu_pages"]:
             self.event("stage_pages", job["req"].request_id, delta=-job["cpu_pages"])
-            self.kv.release_host(job["cpu_pages"])
-            job["cpu_pages"] = 0
             job["staging"].clear()
+            if "stage_buffers" in job:
+                self.kv.release_stage(job.pop("stage_buffers"))
+            else:
+                self.kv.release_host(job["cpu_pages"])
+            job["cpu_pages"] = 0
 
     def stall(self, action, rid):
         event = getattr(self.stalls, action)(rid, time.monotonic())
@@ -630,6 +668,7 @@ class V2Decode(CacheWorker, DecodeWorker):
                 self.restored(job, "host")
             else:
                 self.event("stage_copy", rid, direction="L2->L1", bytes=job["cpu_pages"]*self.page_bytes,
+                           submit_ms=job.pop("stage_submit_ms"),
                            elapsed_ms=1000*(time.monotonic()-job["copy_start"]))
                 self.free_stage(job)
                 self.state(rid, "promoted")
