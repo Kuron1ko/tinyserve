@@ -61,6 +61,8 @@ class PDConfig:
     decision_budget_ms: float = 4.0
     revisit_epsilon: float = 1.0
     cache_event_batch: int = 1  # V2 worker -> runtime IPC, fixed for the service lifetime
+    history_warmup_pages: int = 0
+    reuse_staging_refusal: int = 0
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -80,6 +82,12 @@ class PDConfig:
             raise ValueError("Invalid page limits or prefetch count")
         if type(self.recovery_slots) is not int or self.recovery_slots < 0:
             raise ValueError("recovery_slots must be a nonnegative integer")
+        if type(self.history_warmup_pages) is not int or not 0 <= self.history_warmup_pages <= self.cpu_pages:
+            raise ValueError("history_warmup_pages must fit the CPU page budget")
+        if type(self.reuse_staging_refusal) is not int or self.reuse_staging_refusal not in (0, 1):
+            raise ValueError("reuse_staging_refusal must be 0 or 1")
+        if self.variant == "V1" and (self.history_warmup_pages or self.reuse_staging_refusal):
+            raise ValueError("History warmup and staging retry controls require V2")
         if not all(math.isfinite(v) and v > 0 for v in (
                 self.cost_reference, self.decision_budget_ms, self.revisit_epsilon,
                 self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (

@@ -32,13 +32,19 @@ class CacheWorker:
             cpu_pages=c.cpu_pages, gpu_low=c.gpu_low, gpu_high=c.gpu_high,
             cpu_low=c.cpu_low, cpu_high=c.cpu_high, history=c.variant != "A",
             weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
-            page_copier=getattr(self, "page_copier", None))
+            page_copier=getattr(self, "page_copier", None),
+            reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
+        if c.history_warmup_pages:
+            start = time.monotonic()
+            pages = self.kv.warm_host(c.history_warmup_pages)
+            self.event("history_warmup", pages=pages, elapsed_ms=1000 * (time.monotonic() - start))
 
     def reset(self, m):
         if self.jobs or self.waiting or (self.rank and (self.inflight or self.imports)):
             raise RuntimeError("An experiment reset raced with active work")
         torch.cuda.synchronize(self.device)
         self.cfg = replace(self.cfg, **m["changes"])
+        self.kv.retire_after_sync()
         self.new_cache()
         if self.rank:
             self.new_policy()
@@ -247,7 +253,7 @@ class V2Decode(CacheWorker, DecodeWorker):
                 self.fail(rid, "staging_too_large")
                 return True
             if pins + guard > kv.total and contested:
-                if not restored and locked + guard > kv.total:
+                if self.cfg.reuse_staging_refusal and not restored and locked + guard > kv.total:
                     pages = tuple(req.block_ids)
                     self.defer(job)
                     job["guard_refusal"] = kv.admission_epoch, pages

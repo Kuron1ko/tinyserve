@@ -20,9 +20,12 @@ from test_v2_deadlock import BLOCK, RadixKV, controller, enqueue, history, promp
 def trial():
     worker = controller("D", cpu_pages=192)
     worker.cfg = replace(worker.cfg, max_model_len=16384, efloor_blocks=2, pressure_factor=1.2)
+    if hasattr(worker.cfg, "reuse_staging_refusal"):
+        worker.cfg = replace(worker.cfg, reuse_staging_refusal=1)
     worker.caches = [torch.zeros(2, 97, BLOCK, 1, 1)]
     worker.kv = worker.engine.kv = RadixKV(worker.caches, role="D", namespace="test",
                                          cpu_pages=192, weighted=True, emit=worker.event)
+    worker.kv.reuse_lookup_keys = True
     history(worker, 100000, 38)
     running(worker, "busy", 53)
     head = enqueue(worker, "waiting", prompt(100000, 48))

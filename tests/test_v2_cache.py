@@ -48,7 +48,7 @@ class CacheTest(unittest.TestCase):
         return [e for e in self.events if e["kind"] == kind]
 
     def test_provisional_retry_only_caches_exact_input_hashes(self):
-        kv = self.make()
+        kv = self.make(reuse_lookup_keys=True)
         a = req()
         self.assertEqual(kv.acquire(a, provisional=True), (0, 0))
         keys = a._v2_lease.keys.copy()
@@ -66,11 +66,41 @@ class CacheTest(unittest.TestCase):
         self.assertNotEqual(a._v2_lease.keys[1], keys[1])
         changed = a._v2_lease.keys.copy()
         kv.abort_lookup(a)
-        other_kv = self.make(namespace="another")
+        other_kv = self.make(namespace="another", reuse_lookup_keys=True)
         self.assertEqual(other_kv.acquire(a, provisional=True), (0, 0))
         self.assertNotEqual(a._v2_lease.keys, changed)
         other_kv.confirm(a)
         self.assertIsNone(a._v2_lookup_keys)
+
+    def test_reset_drops_old_host_tensors_and_pending_callbacks(self):
+        import weakref
+        kv = self.make(cpu_pages=4, pages=4)
+        a = req(tokens=(1, 2, 3, 4))
+        self.write(kv, a)
+        kv.free_request(a)
+        kv.reclaim(kv.total)
+        leaf = next(n for n in kv._owner if n and n.host is not None)
+        ref = weakref.ref(leaf.host)
+        self.assertIsNotNone(ref())
+        self.assertTrue(kv.pending)
+        kv.retire_after_sync()
+        self.assertIsNone(ref())
+        self.assertFalse(kv.pending)
+        self.assertFalse(kv._root.children)
+        self.assertIsNone(leaf.parent)
+
+    def test_warmup_never_takes_a_lease_or_creates_a_directory_entry(self):
+        from pd.config import PDConfig
+        kv = self.make(cpu_pages=4, pages=4)
+        self.assertEqual(kv.warm_host(4), 4)
+        self.assertEqual(kv.host_free, 4)
+        self.assertFalse(self.events)
+        self.assertEqual(self.make(cpu_pages=4, history=False).warm_host(4), 0)
+        with self.assertRaises(ValueError):
+            kv.warm_host(5)
+        for count in (True, 1.5, -1, 5):
+            with self.assertRaises(ValueError):
+                PDConfig(model="demo", variant="B", cpu_pages=4, history_warmup_pages=count)
 
     def test_move_timings_separate_allocation_enqueue_and_poll(self):
         kv = self.make(cpu_pages=4, pages=4)

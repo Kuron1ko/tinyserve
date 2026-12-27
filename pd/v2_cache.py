@@ -93,7 +93,8 @@ class RadixKV:
     def __init__(self, caches, *, role, namespace, cpu_pages=0, gpu_pages=None,
                  gpu_high=.95, gpu_low=.8, cpu_high=.95, cpu_low=.8,
                  weighted=False, epsilon=1., emit=None, history=True,
-                 ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None):
+                 ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
+                 reuse_lookup_keys=False):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -104,6 +105,7 @@ class RadixKV:
         if role not in ("P", "D") or not namespace or epsilon <= 0:
             raise ValueError("Expected a P/D role, namespace and positive epsilon")
         self.role, self.history, self.weighted = role, history, weighted
+        self.reuse_lookup_keys = reuse_lookup_keys
         self._clock, self._emit, self.epsilon = clock, emit, epsilon
         self.gpu = Watermarks(self.total, gpu_high, gpu_low)
         self.cpu = Watermarks(cpu_pages, cpu_high, cpu_low)
@@ -127,6 +129,31 @@ class RadixKV:
         self._drain = {1: False, 2: False}
         self._blocked = {}
         self._totals = Counter()
+
+    def retire_after_sync(self):
+        """Discard a quiescent experimental cache after the device was synchronized.
+
+        Parent/child cycles otherwise retain pinned tensors across resets. No
+        callbacks on this retired tree may run or emit locations for the next run.
+        """
+        self._jobs.clear()
+        nodes = [self._root]
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.children.values())
+            node.children.clear()
+            node.host = None
+            node.parent = None
+
+    def warm_host(self, count):
+        """Warm only the allocator. No cache entries or reservations are created."""
+        if count < 0 or count > self.host_free:
+            raise ValueError("Warmup exceeds available host budget")
+        if not self.history or not count:
+            return 0
+        # Hold all allocations together so this exercises distinct slots.
+        buffers = [self.transfers.host_page() for _ in range(count)]
+        return len(buffers)
 
     @property
     def num_free(self):
@@ -533,13 +560,14 @@ class RadixKV:
             # Only the chained metadata is invariant across a deferred grant.
             # Rewalk the actual radix tree and check the full token values on
             # every retry. Never reuse a physical page based on a digest.
-            cached = getattr(req, "_v2_lookup_keys", None) if provisional else None
+            reuse = provisional and self.reuse_lookup_keys
+            cached = getattr(req, "_v2_lookup_keys", None) if reuse else None
             if (cached is not None and cached[0] == self._root.key and len(cached[2]) == end
                     and cached[1] == req.token_ids[:end * self.block_size]):
                 lease.keys = cached[2].copy()
             else:
                 self._extend(req, lease, end)
-                if provisional and end:
+                if reuse and end:
                     req._v2_lookup_keys = (self._root.key, req.token_ids[:end * self.block_size],
                                            lease.keys.copy())
             now = self._clock() if now is None else now

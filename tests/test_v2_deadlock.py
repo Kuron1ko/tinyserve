@@ -131,6 +131,7 @@ class V2DeadlockTests(unittest.TestCase):
         for variant in ("B", "C1", "C", "D"):
             with self.subTest(variant=variant):
                 w = controller(variant)
+                w.cfg = replace(w.cfg, reuse_staging_refusal=1)
                 history(w, 100, 4)
                 running(w, "busy", 4)
                 job = enqueue(w, "head", prompt(100, 7))
@@ -156,6 +157,7 @@ class V2DeadlockTests(unittest.TestCase):
 
     def test_cpu_guard_rechecks_after_unpinned_competitor_is_cancelled(self):
         w = controller("B")
+        w.cfg = replace(w.cfg, reuse_staging_refusal=1)
         w.cfg = replace(w.cfg, pressure_factor=2.0)
         history(w, 100, 4)
         # This CPU landing has no prefix, so cancelling it changes contention
@@ -179,6 +181,7 @@ class V2DeadlockTests(unittest.TestCase):
 
     def test_cpu_guard_rechecks_gpu_placement_while_still_contested(self):
         w = controller("B")
+        w.cfg = replace(w.cfg, reuse_staging_refusal=1)
         history(w, 100, 4)
         running(w, "stay", 1)
         running(w, "leave", 3)
