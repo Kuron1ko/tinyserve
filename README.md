@@ -209,8 +209,9 @@ python tests/smoke_v2_recovery.py --trace artifacts/lab/events.jsonl --output ar
 | `--input-staging both` | P 和 D | 同时开两条路径，需 `--decode-execution graph` |
 | `--cap-headroom 0` | 默认 | 按配置预留，默认 256 token，受剩余上下文限制 |
 | `--cap-headroom 1` | V2 实验组 | 额外限制为至多 `max_tokens - 1` 个 KV 位置，仍按整页分配 |
+| `--l2-recency 1` | 仅 `--variant D` | 对近期访问且有复用记录的主存叶页限制驱逐分数，L1 保持不变，默认关闭 |
 
-[逐版结果和复算命令](docs/V2_INPUT_AND_RESERVATION.md)使用 `--input-staging prefill` 做预留开关对照。缩减预留会改变准入时序，V2.0 的 TTFT 有回退，未设为默认。
+[逐版结果和复算命令](docs/V2_INPUT_AND_RESERVATION.md)使用 `--input-staging prefill` 做预留开关对照。缩减预留会改变准入时序，V2.0 的 TTFT 有回退，未设为默认。[L2 近期访问保护三组对照](docs/V2_OPTIMIZATION.md#v23-主存近期访问保护)中，主压力组减少了 P 端重算，但首 token 尾延迟上升，默认仍关闭。
 
 ## 6. 常见问题
 
