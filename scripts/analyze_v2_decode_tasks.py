@@ -12,7 +12,14 @@ from pd.agentic_metrics import intervals_ms, quantiles
 from scripts.audit_v2_runs import read, records
 
 
-def summarize(events, overlap, max_pages):
+def summarize(events, overlap, max_pages, *, scatter4=False):
+    """Count only physical history moves. A final metrics sample may miss late calls."""
+    if scatter4 and max_pages != 4:
+        raise ValueError("Four-page scatter requires a four-page group")
+    sampled = None
+    rows = Counter()
+    uploads = full = 0
+    submit_ms = 0.0
     batches = lookahead = futures = pages = tasks = copied_bytes = 0
     sizes, moves = Counter(), Counter()
     groups = {}
@@ -21,6 +28,7 @@ def summarize(events, overlap, max_pages):
         if e.get("role") != "D":
             continue
         if e["kind"] == "decode_batch":
+            rows[len(e["rids"])] += 1
             batches += 1
             if overlap:
                 if e.get("batch_id") != batches:
@@ -33,7 +41,16 @@ def summarize(events, overlap, max_pages):
                 prev = set(e["rids"])
             elif "batch_id" in e:
                 raise ValueError("Unexpected overlap batch")
+        elif e["kind"] == "metrics" and "kv_history_scatter4_calls" in e.get("cache", {}):
+            current = e["cache"]["kv_history_scatter4_calls"]
+            if current < (sampled or 0) or (current and not scatter4):
+                raise ValueError("Inconsistent history scatter counter")
+            sampled = current
         elif e["kind"] == "cache_move" and e["bytes"]:
+            if e["direction"] == "L2->L1":
+                uploads += 1
+                # _flush_moves divides the task cost over its member pages.
+                submit_ms += e.get("copy_submit_ms", 0.0)
             pages += 1
             copied_bytes += e["bytes"]
             moves[e["direction"] + "/" + e.get("reason", "unknown")] += 1
@@ -50,11 +67,14 @@ def summarize(events, overlap, max_pages):
                 indices.add(index)
                 if index:
                     continue
+            full += int(e["direction"] == "L2->L1" and size == 4)
             tasks += 1
             sizes[size] += 1
     if any(len(indices) != size for size, _, indices in groups.values()):
         raise ValueError("Incomplete history task")
-    return dict(batches=batches, lookahead=lookahead, future_rows=futures, pages=pages,
+    return dict(batches=batches, batch_rows=dict(rows), lookahead=lookahead, future_rows=futures, pages=pages,
+                h2d_pages=uploads, h2d_four_page_tasks=full, h2d_submit_ms=submit_ms,
+                scatter4_sampled=sampled, triton_scatter_estimate=uploads-3*full if scatter4 else uploads,
                 tasks=tasks, task_sizes=dict(sizes), copied_bytes=copied_bytes, moves=dict(moves))
 
 
@@ -66,14 +86,14 @@ def report(root):
         folder = path.parent
         cfg = read(folder / "reset.json")["config"]
         stats = summarize(records(folder / "events.jsonl"), cfg.get("overlap_schedule", 0),
-                          cfg.get("history_batch_pages", 1))
+                          cfg.get("history_batch_pages", 1), scatter4=bool(cfg.get("history_scatter4", 0)))
         first, later = [], []
         for req in records(folder / "results.jsonl"):
             if req["ok"]:
                 gaps = intervals_ms(req)
                 first.extend(gaps[:1])
                 later.extend(gaps[1:])
-        yield dict(run=str(folder), suite=job["suite"], seed=job["seed"],
+        yield dict(run=str(folder), suite=job["suite"], seed=job["seed"], variant=cfg["variant"],
                    itl_p50_ms=quantiles(first + later)["p50"],
                    first_gap_p99_ms=quantiles(first)["p99"],
                    later_gaps_p99_ms=quantiles(later)["p99"], **stats)

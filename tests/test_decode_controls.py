@@ -24,6 +24,26 @@ class DecodeControlTests(unittest.TestCase):
                                   for r in group}, {(0, 1), (1, 1), (0, 4)})
         self.assertEqual(set(orders), set(permutations("bop")))
 
+    def test_scatter_counts_only_full_uploads(self):
+        page = dict(role="D", kind="cache_move", bytes=8, direction="L2->L1",
+                    history_batch_id=1, history_batch_size=4, copy_submit_ms=.25)
+        pages = [dict(page, history_batch_index=i) for i in range(4)]
+        moves = pages + [dict(p, direction="L1->L2", history_batch_id=2) for p in pages]
+        moves += [dict(page, history_batch_size=1), dict(page, bytes=0)]
+        self.assertEqual(summarize(moves, 0, 4)["triton_scatter_estimate"], 5)
+        sample = dict(role="D", kind="metrics", cache=dict(kv_history_scatter4_calls=1))
+        stats = summarize(moves + [sample], 0, 4, scatter4=True)
+        self.assertEqual((stats["h2d_pages"], stats["h2d_four_page_tasks"]), (5, 1))
+        self.assertEqual(stats["triton_scatter_estimate"], 2)
+        self.assertEqual(stats["scatter4_sampled"], 1)
+        self.assertEqual(stats["h2d_submit_ms"], 1.25)
+        with self.assertRaisesRegex(ValueError, "counter"):
+            summarize([sample], 0, 4)
+        with self.assertRaisesRegex(ValueError, "counter"):
+            summarize([sample, dict(sample, cache=dict(kv_history_scatter4_calls=0))], 0, 4, scatter4=True)
+        with self.assertRaises(ValueError):
+            summarize([], 0, 1, scatter4=True)
+
     def test_count_tasks_and_future_rows(self):
         first = dict(role="D", kind="decode_batch", rids=["a", "b"], batch_id=1,
                      lookahead=False, future_rows=0)
