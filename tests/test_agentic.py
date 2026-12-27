@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from contextlib import redirect_stdout
 import io
 import json
@@ -15,6 +16,8 @@ from pd.agentic import (digest, encode, flatten, make_mapper, parse_root, read_w
                         split_for, token_digest)
 from pd.agentic_metrics import paired, set_outcome, summarize
 from scripts import run_v2_matrix as matrix
+from scripts.audit_v2_runs import audit_arrivals
+from scripts.compare_v2_sessions import timeline
 
 
 class Vocabulary:
@@ -196,6 +199,58 @@ class AgenticTests(unittest.TestCase):
         self.assertEqual(result["requests"], 1)
         with self.assertRaisesRegex(ValueError, "different replay plans"):
             paired(left.output, regression.output)
+
+    def test_fixed_arrivals_preserve_plan_but_do_not_wait_for_parent(self):
+        source = self.options("source")
+        old = self.measure(source, lambda req: response(json.loads(req.content)))
+        path = Path(source.output)
+        previous = list(map(json.loads, path.read_bytes().splitlines()))
+        # Results can be in completion order, independent of request order.
+        path.write_bytes(b"".join(encode(r) + b"\n" for r in reversed(previous)))
+        args = self.options("results", "--fixed-arrivals", source.output)
+        released = asyncio.Event()
+
+        async def handler(req):
+            body = json.loads(req.content)
+            if body["x_request_id"] == previous[0]["client_id"]:
+                await asyncio.wait_for(released.wait(), timeout=2)
+            else:
+                released.set()
+            return response(body)
+
+        new = self.measure(args, handler)
+        self.assertEqual(new["succeeded"], 4)
+        self.assertNotEqual(new["plan_sha256"], old["plan_sha256"])
+        rows = list(map(json.loads, Path(args.output).read_bytes().splitlines()))
+        self.assertEqual({r["client_id"]: r["planned_arrival_s"] for r in rows},
+                         {r["client_id"]: r["planned_arrival_s"] for r in previous})
+        self.assertEqual(len(timeline(rows)["requests"]), 4)
+        counts, errors = Counter(), []
+        audit_arrivals(self.folder, rows, new, counts, errors)
+        self.assertFalse(errors)
+        self.assertGreaterEqual(counts["overlapping_dependencies"], 1)
+        self.assertEqual(counts["fixed_arrivals"], 4)
+        audit_arrivals(self.folder, rows, old, Counter(), errors)
+        self.assertTrue(errors)
+        rows[0]["planned_arrival_s"] += 1
+        errors = []
+        audit_arrivals(self.folder, rows, new, Counter(), errors)
+        self.assertTrue(errors)
+
+    def test_fixed_arrivals_reject_edited_or_unpaired_sources(self):
+        source = self.options("source")
+        self.measure(source, lambda req: response(json.loads(req.content)))
+        args = self.options("new", "--fixed-arrivals", source.output)
+        with self.assertRaisesRegex(ValueError, "same plan"):
+            self.measure(self.options("changed", "--fixed-arrivals", source.output, "--wait-scale", "0"),
+                         lambda req: self.fail("must not dispatch"))
+        file = Path(source.output)
+        rows = list(map(json.loads, file.read_bytes().splitlines()))
+        for bad in (rows[:-1], rows[1:] + [rows[1]], [dict(rows[0], ok=False), *rows[1:]],
+                    [dict(rows[0], planned_arrival_s=1), *rows[1:]]):
+            file.write_bytes(b"".join(encode(r) + b"\n" for r in bad))
+            with self.assertRaises(ValueError):
+                self.measure(args, lambda req: self.fail("must not dispatch"))
 
     def test_single_output_and_failed_rows_never_inflate_goodput(self):
         slo = {"ttft_ms": {"short": 200, "long": 250}, "max_gap_ms": 80}

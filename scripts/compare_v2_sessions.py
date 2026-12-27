@@ -1,4 +1,4 @@
-"""Separate changes in request latency from shifts in closed-loop submission times.
+"""Separate changes in request latency from shifts in submission times.
 
 python scripts/compare_v2_sessions.py artifacts/opt/out/rmsOn01 artifacts/opt/out/rmsOn23 \
     --versions A B0 --output sessions.json
@@ -30,7 +30,9 @@ def timeline(rows):
     for cid, row in records.items():
         deps = [records[k]["completion_s"] for k in row["depends_on"]]
         due = row["root_arrival_s"]
-        if deps:
+        if "fixed_arrival_s" in row:
+            due = row["fixed_arrival_s"]
+        elif deps:
             due = max([deps[0] + row["dependency_wait_s"], *deps[1:]])
         send, done = row["actual_send_s"], row["completion_s"]
         ttft = row["token_times_s"][0]

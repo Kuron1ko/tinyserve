@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 
@@ -72,6 +73,48 @@ class ResidualAudit:
             self.mirrors[page] = pair
 
 
+def audit_arrivals(folder, rows, report, summary, errors):
+    """Only explicit open-loop diagnostics may overlap dependency completions."""
+    fixed = bool(report.get("config", {}).get("fixed_arrivals"))
+    by_id = {r["client_id"]: r for r in rows}
+    if fixed:
+        plan = read(folder / "results.plan.json")
+        header = plan["header"]
+        entries = {e["client_id"]: e for e in plan["entries"]}
+
+        def checksum(head, items):
+            payload = json.dumps([head, items], sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, allow_nan=False).encode()
+            return hashlib.sha256(payload).hexdigest()
+
+        base = {k: v for k, v in header.items() if k not in ("arrival_mode", "source_plan_sha256")}
+        original = [{k: v for k, v in e.items() if k != "fixed_arrival_s"} for e in plan["entries"]]
+        if (header.get("arrival_mode") != "fixed" or len(entries) != len(plan["entries"])
+                or len(entries) != len(rows) or entries.keys() != by_id.keys()
+                or header.get("source_plan_sha256") != checksum(base, original)
+                or checksum(header, plan["entries"]) != report["plan_sha256"]):
+            errors.append("Invalid fixed-arrival plan")
+            return
+    for r in rows:
+        key = r["client_id"]
+        parents = [by_id[k] for k in r["depends_on"]]
+        overlap = any(r["actual_send_s"] + 1e-5 < p["completion_s"] for p in parents)
+        if not fixed:
+            if overlap or "fixed_arrival_s" in r:
+                errors.append(f"Dependency violation {key}")
+            continue
+        due = entries[key]["fixed_arrival_s"]
+        sent = r["actual_send_s"]
+        if (not 0 <= due <= sent + 1e-5 or not math.isfinite(sent)
+                or r["planned_arrival_s"] != due or r["fixed_arrival_s"] != due
+                or r["depends_on"] != entries[key]["depends_on"]
+                or not math.isclose(r["dispatch_lag_s"], sent - due, abs_tol=1e-8)):
+            errors.append(f"Fixed arrival mismatch {key}")
+        summary["fixed_arrivals"] += 1
+        summary["overlapping_dependencies"] += int(overlap)
+        summary["out_of_order_sends"] += int(any(sent < p["actual_send_s"] for p in parents))
+
+
 def audit_round(folder):
     rows = list(records(folder/"results.jsonl"))
     report = read(folder/"results.summary.json")
@@ -84,10 +127,7 @@ def audit_round(folder):
         errors.append("Replay incomplete or repeated")
     if any(summary[key] != report[key] for key in ("requests", "succeeded", "failed")):
         errors.append("Client totals disagree")
-    for r in rows:
-        dependency_ends = [by_id[k]["completion_s"] for k in r["depends_on"]]
-        if any(r["actual_send_s"] + 1e-5 < end for end in dependency_ends):
-            errors.append(f"Dependency violation {r['client_id']}")
+    audit_arrivals(folder, rows, report, summary, errors)
     states = read(folder/"after_metrics.json")
     if states["inflight_requests"]:
         errors.append("Active streams after drain")

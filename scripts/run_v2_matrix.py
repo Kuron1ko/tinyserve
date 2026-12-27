@@ -187,7 +187,8 @@ def client_args(config, job, output):
     args = ["--model", config["model"], "--url", config["url"],
             "--workload-file", params["workload_file"], "--seed", str(job["seed"]),
             "--output", str(output), "--no-warmup"]
-    for key in ("timeout", "sessions", "roots_file", "rate", "wait_scale", "arrival_scale", "short_max_tokens"):
+    for key in ("timeout", "sessions", "roots_file", "rate", "wait_scale", "arrival_scale", "short_max_tokens",
+                "fixed_arrivals"):
         if params.get(key) is not None:
             args += ["--" + key.replace("_", "-"), str(params[key])]
     if suite.get("write_slo"):

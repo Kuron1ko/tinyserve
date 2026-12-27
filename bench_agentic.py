@@ -43,6 +43,33 @@ def build_plan(roots, args, short_max):
     return entries, bodies
 
 
+def fixed_plan(path, header, plan):
+    """Use one successful closed-loop run's due times, without its dispatch lag."""
+    path = Path(path)
+    source = json.loads(path.with_suffix(".summary.json").read_bytes())
+    base = digest(encode([header, plan]))
+    if (source["plan_sha256"] != base or not source["plan_complete"]
+            or source["succeeded"] != len(plan) or source["failed"]):
+        raise ValueError("Fixed arrivals require a complete successful run of the same plan")
+    with path.open("rb") as stream:
+        rows = [json.loads(line) for line in stream]
+    lookup = {r["client_id"]: r for r in rows}
+    if len(rows) != len(plan) or set(lookup) != {e["client_id"] for e in plan}:
+        raise ValueError("Missing or duplicate fixed-arrival sources")
+    entries = []
+    for entry in plan:
+        row = lookup[entry["client_id"]]
+        deps = [lookup[k]["completion_s"] for k in entry["depends_on"]]
+        due = max([deps[0] + entry["dependency_wait_s"], *deps[1:]]) if deps else entry["root_arrival_s"]
+        if (not row["ok"] or any(row[k] != v for k, v in entry.items())
+                or not 0 <= due <= row["actual_send_s"] + 1e-5
+                or not row["actual_send_s"] <= row["completion_s"] < math.inf
+                or due != row["planned_arrival_s"]):
+            raise ValueError(f"Source content or timing mismatch for {entry['client_id']}")
+        entries.append(dict(entry, fixed_arrival_s=due))
+    return dict(header, arrival_mode="fixed", source_plan_sha256=base), entries
+
+
 class StreamFailure(Exception):
     def __init__(self, kind, reason):
         self.kind = kind
@@ -131,7 +158,9 @@ async def replay(client, args, plan, bodies, slo, stream):
     async def run(entry):
         deps = entry["depends_on"]
         due = entry["root_arrival_s"]
-        if deps:
+        if args.fixed_arrivals:
+            due = entry["fixed_arrival_s"]
+        elif deps:
             # The recorded tool gap already includes the time subagents took.
             # Only let slower dependencies push out the next parent step.
             previous = await tasks[deps[0]]
@@ -167,6 +196,8 @@ async def benchmark(args, tokenizer, transport=None):
     plan, bodies = build_plan(roots, args, short_max)
     header = {"data_sha256": meta["data_sha256"], "timeout": args.timeout,
               "short_max_tokens": short_max, "warmup": not args.no_warmup}
+    if args.fixed_arrivals:
+        header, plan = fixed_plan(args.fixed_arrivals, header, plan)
     plan_hash = digest(encode([header, plan]))
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,6 +251,8 @@ def parse_args(argv=None):
     schedule.add_argument("--arrival-scale", type=float, default=1, help="Trace root interval multiplier")
     parser.add_argument("--wait-scale", type=float, default=1, help="Dependency gap multiplier")
     parser.add_argument("--seed", type=int, default=0, help="Poisson arrivals only")
+    parser.add_argument("--fixed-arrivals", metavar="RESULTS_JSONL",
+                        help="Diagnostic open-loop replay at a matching run's planned timestamps")
     parser.add_argument("--first-turn-only", action="store_true")
     parser.add_argument("--save-token-ids", action="store_true")
     parser.add_argument("--no-warmup", action="store_true")

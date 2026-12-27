@@ -156,7 +156,12 @@ def report(root):
         if signature is not None and signature != current:
             raise ValueError(f"Plan, effective settings, workers or inputs changed in {folder}")
         signature = current
+        if bool(matrix.get("fixed_arrivals") or job["options"].get("fixed_arrivals")) != bool(counts["fixed_arrivals"]):
+            raise ValueError(f"Arrival mode differs from matrix in {folder}")
         result.append(dict(round=job["suite"], **run, output_tokens=counts["verified_tokens"],
+                           overlapping_dependencies=counts["overlapping_dependencies"],
+                           out_of_order_sends=counts["out_of_order_sends"],
+                           dispatch_lag_ms=distribution(1000*r["dispatch_lag_s"] for r in clients),
                            **measure(folder, cfg, clients, samples)))
 
     keys = ("ttft_mean_ms", "ttft_p50_ms", "ttft_p95_ms", "ttft_p99_ms", "p_hit_pct", "d_hit_pct",
@@ -177,6 +182,7 @@ def main():
     plan.add_argument("--count", type=int, default=10)
     plan.add_argument("--seed", type=int, default=0)
     plan.add_argument("--suite", default="gpu")
+    plan.add_argument("--fixed-arrivals", help="Freeze due times from this closed-loop results.jsonl")
     plan.add_argument("--output", type=Path, required=True)
     inspect = modes.add_parser("report")
     inspect.add_argument("root", type=Path)
@@ -184,6 +190,8 @@ def main():
     args = cli.parse_args()
     if args.mode == "plan":
         obj = repeat_config(read(args.matrix), args.count, args.seed, args.suite)
+        if args.fixed_arrivals:
+            obj["fixed_arrivals"] = args.fixed_arrivals
     else:
         obj = report(args.root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
