@@ -6,6 +6,7 @@ from pd.config import PDConfig
 from pd.worker import make_engine
 from pd_server import build_parser, config_from_args
 from scripts.run_v2_matrix import check_fused_kernels, jobs, matrix_fused_kernels
+from scripts.v2_growth import plans as growth_plans
 from scripts.v2_plans import optimization_plans, plans
 
 
@@ -33,6 +34,21 @@ class PrefillTileOptions(unittest.TestCase):
         check_fused_kernels({}, {})  # pre-switch archives
         with self.assertRaisesRegex(ValueError, "prefill_tiles"):
             check_fused_kernels({"prefill_tiles": 1}, {})
+
+    def test_expansion_uses_frozen_groups(self):
+        names = ["shared27_gap1216", "shared1_gap288", "disjoint0", "disjoint1", "disjoint2"]
+        turn = dict(root_id="r", input_tokens=512, output_tokens=1024)
+        groups = [(name, [turn], 10, dict(rate=30)) for name in names]
+        with patch("scripts.v2_growth.select", return_value=groups):
+            designs = growth_plans(Path("frozen"))
+        included = []
+        for pair in ("01", "23"):
+            cfg = designs[f"artifacts/plans/tilesGrowth{pair}.json"]
+            control = designs[f"artifacts/plans/rmsGrowth{pair}.json"]
+            self.assertEqual(cfg, dict(control, url=cfg["url"], prefill_tiles=1))
+            included.extend(s["name"] for s in cfg["suites"])
+            self.assertEqual(len(list(jobs(cfg))), len(cfg["suites"]) * 10)
+        self.assertCountEqual(included, names)
 
     def test_only_tiles_change_in_each_cohort(self):
         designs = optimization_plans({}, plans("q", Path("frozen"), "slo")["limited"])

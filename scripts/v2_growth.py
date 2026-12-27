@@ -94,6 +94,9 @@ def plans(frozen):
         files[f"artifacts/plans/rmsGrowth{suffix}.json"] = dict(
             files[f"artifacts/plans/ropeGrowth{suffix}.json"], url=f"http://127.0.0.1:210{suffix}",
             fused_rms=1)
+        files[f"artifacts/plans/tilesGrowth{suffix}.json"] = dict(
+            files[f"artifacts/plans/rmsGrowth{suffix}.json"], url=f"http://127.0.0.1:215{suffix}",
+            prefill_tiles=1)
     for label, port, indices in (("confirm01", 8110, (0, 1, 4)), ("confirm23", 8111, (2, 3))):
         more = [dict(suites[i], variants=["C", "B"], seeds=[1, 2, 3, 4]) for i in indices]
         files[f"artifacts/plans/{label}.json"] = dict(base, url=f"http://127.0.0.1:{port}", suites=more)
