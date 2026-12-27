@@ -1,6 +1,6 @@
-"""Single-GPU replay of numerical discrepancies in the inputs or headroom traces.
+"""Single-GPU replay of numerical discrepancies in the inputs, headroom or recency traces.
 
-Use audited input IDs and the real P row shapes. For the three D steps use
+Use audited input IDs and the real P row shapes. For D steps use
 the recorded graph bucket, row order and context lengths. Peers are independent
 fillers, without transport, scheduler races or physical page migration.
 
@@ -9,6 +9,9 @@ save just the shapes and input digests. Run --plan plan.json
 with the same frozen inputs and a local Qwen2.5-1.5B directory on the test host.
 Use --headroom with cap01 and cap23 for all mismatches through their first
 different token. Reject cases with an unproven first-turn source or D hit.
+Use --recency with one recency directory for an isolated shape experiment:
+for D hits, substitute the full reconstructed P prefix and flag this in the
+report. This does not validate the bytes of D's resident copies.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -27,7 +30,7 @@ from pd.agentic import token_digest
 PAGE = 256
 
 
-def trace(directory, prefix, turn, steps, *, shared_source=False):
+def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_prefix=False):
     rows = {r["request_id"]: r for r in map(json.loads, (directory / "results.jsonl").read_bytes().splitlines())}
     chain = sorted((rid for rid, r in rows.items() if r["client_id"].startswith(prefix)
                     and r["turn"] <= turn), key=lambda rid: rows[rid]["turn"])
@@ -38,7 +41,7 @@ def trace(directory, prefix, turn, steps, *, shared_source=False):
     previous = []
     # A first turn can reuse a page produced by a different session.
     # Track that page's original allocation, not merely a matching digest.
-    owners, origin, allocated = {}, [], Counter()
+    owners, origins, allocated = {}, defaultdict(list), Counter()
     tags = (b'"prefill_step"', b'"decode_batch"', b'"cache_lookup"')
     if shared_source:
         tags += (b'"cache_ref"',)
@@ -53,8 +56,8 @@ def trace(directory, prefix, turn, steps, *, shared_source=False):
                 if e["action"] == "allocate":
                     owners[key] = rid, allocated[rid]
                     allocated[rid] += 1
-                elif rid == chain[0] and e["action"] == "hit":
-                    origin.append(owners.get(key))
+                elif e["action"] == "hit":
+                    origins[rid].append(owners.get(key))
             elif e["kind"] == "cache_lookup":
                 hits[rid, e["role"]] = e["l1_pages"] + e["l2_pages"]
             elif e["kind"] == "prefill_step":
@@ -62,19 +65,25 @@ def trace(directory, prefix, turn, steps, *, shared_source=False):
             elif e["kind"] == "decode_batch" and len(decode) < steps:
                 ids = e["rids"]
                 if target in ids:
-                    if decode and (not e["lookahead"] or any(r not in previous for r in ids)):
+                    if decode and (not e["lookahead"] or target not in previous):
                         raise ValueError("Expected consecutive lookahead batches")
                     decode.append([(r == target, rows[r]["input_tokens"] + submitted[r],
                                     previous.index(r) if r in previous else None) for r in ids])
                 previous = ids
                 submitted.update(ids)
-    if len(decode) != steps or (steps and hits[target, "D"]):
+    resident = hits[target, "D"] if steps else 0
+    if len(decode) != steps or (resident and not substitute_prefix):
         raise ValueError("D replay requires a complete transfer and complete batch trace")
-    if shared_source and hits[chain[0], "P"]:
-        source = origin[0][0] if origin and origin[0] else None
-        if (not source or hits[source, "P"] or
-                origin != [(source, i) for i in range(hits[chain[0], "P"])]):
-            raise ValueError("Cannot prove a single uncached physical prefix source")
+    while shared_source and hits[chain[0], "P"]:
+        # The last contributing peer can itself have inherited earlier pages.
+        # Prove its own prefix is exactly that earlier chain of allocations.
+        n = hits[chain[0], "P"]
+        origin = origins[chain[0]]
+        source = origin[-1][0] if origin and origin[-1] else None
+        shared = hits.get((source, "P"), n)
+        if (source in chain or shared >= n or origin[:shared] != origins[source] or
+                origin[shared:] != [(source, i) for i in range(n - shared)]):
+            raise ValueError("Cannot prove physical prefix source")
         chain.insert(0, source)
     turns = []
     for rid in chain:
@@ -82,7 +91,10 @@ def trace(directory, prefix, turn, steps, *, shared_source=False):
         plan = [[(k == rid, start, count, rows[k]["input_tokens"]) for k, start, count in batch]
                 for batch in batches.values() if any(k == rid for k, _, _ in batch)]
         turns.append(dict(digest=r["input_sha256"], cached=hits[rid, "P"] * PAGE, batches=plan))
-    return dict(turns=turns, decode=decode, expected=rows[target]["output_token_ids"][:steps+1])
+    case = dict(turns=turns, decode=decode, expected=rows[target]["output_token_ids"][:steps+1])
+    if resident:
+        case["substituted_d_pages"] = resident
+    return case
 
 
 def prompts(path, cases):
@@ -173,10 +185,9 @@ def replay(runner, inputs, case, mode):
     prompt_digest = kv(current.prompt_len)
     prior = None
     for rows in case["decode"]:
-        # Real predecessors for target and subsequent graph rows. Only peers
-        # in the first step have no predecessor tensor, so give them token 1.
+        # New filler peers do not have GPU predecessors. Give them token 1.
         batch = prepare([(active, s, 1, 1) for active, s, _ in rows])
-        src = tuple(-prev-1 if prior is not None else tokens[0] if active else 1
+        src = tuple(-prev-1 if prior is not None and prev is not None else tokens[0] if active else 1
                     for active, _, prev in rows)
         prior, scores = runner.run(batch, overlap_ids=src, previous_tokens=prior)
         idx, = [i for i, r in enumerate(rows) if r[0]]
@@ -208,11 +219,12 @@ def collect(roots):
     return cases
 
 
-def headroom_cases(roots):
+def headroom_cases(roots, *, recency=False):
     """Replay both arms through the first divergence, including the common prefix."""
     cases = {}
     for root in roots:
-        for off in sorted(root.glob("cap*off/s*/*/attempt_001/results.jsonl")):
+        pattern = "recency" if recency else "cap"
+        for off in sorted(root.glob(pattern + "*off/s*/*/attempt_001/results.jsonl")):
             suite = off.parents[3].name
             on = root / (suite[:-3] + "on") / off.relative_to(off.parents[3])
             left, right = (list(map(json.loads, f.read_bytes().splitlines())) for f in (off, on))
@@ -233,12 +245,14 @@ def headroom_cases(roots):
                     key = f"{prefix[:6]}-{turn}/{file.parents[3].name}/{file.parents[1].name}"
                     if key in cases:
                         raise ValueError(f"Duplicate headroom case {key}")
-                    cases[key] = trace(file.parent, prefix, turn, steps, shared_source=True)
+                    cases[key] = trace(file.parent, prefix, turn, steps, shared_source=True,
+                                       substitute_prefix=recency)
     return cases
 
 
 def export_plan(path, cases):
-    shapes = {name: dict(turns=c["turns"], decode=c["decode"]) for name, c in cases.items()}
+    shapes = {name: {k: c[k] for k in ("turns", "decode", "substituted_d_pages") if k in c}
+              for name, c in cases.items()}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(shapes, separators=(",", ":")), encoding="utf-8")
 
@@ -248,7 +262,9 @@ def main():
     parser.add_argument("roots", nargs="*", type=Path)
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--export-plan", type=Path)
-    parser.add_argument("--headroom", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--headroom", action="store_true")
+    mode.add_argument("--recency", action="store_true", help="Replay D off/on with full P prefixes")
     parser.add_argument("--export-expected", type=Path, help="Write original token samples separately")
     parser.add_argument("--workload", type=Path, default=Path("artifacts/frozen/evaluation.jsonl"))
     parser.add_argument("--model", type=Path, default=Path("models/Qwen2.5-1.5B"))
@@ -256,10 +272,15 @@ def main():
     args = parser.parse_args()
     if bool(args.roots) == bool(args.plan):
         parser.error("Provide either the input run directories or --plan")
-    if args.plan and (args.headroom or args.export_expected):
+    if args.plan and (args.headroom or args.recency or args.export_expected):
         parser.error("Export samples or select headroom only from original run directories")
     loader = headroom_cases if args.headroom else collect
-    cases = json.loads(args.plan.read_bytes()) if args.plan else loader(args.roots)
+    if args.recency:
+        if len(args.roots) != 1:
+            parser.error("Use one recency directory at a time")
+        cases = headroom_cases(args.roots, recency=True)
+    else:
+        cases = json.loads(args.plan.read_bytes()) if args.plan else loader(args.roots)
     if not cases:
         parser.error("Empty plan")
     if args.export_expected:

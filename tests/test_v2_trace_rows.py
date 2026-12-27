@@ -76,6 +76,38 @@ class TraceRowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "physical prefix source"):
             trace(self.root, "other", 0, 0, shared_source=True)
 
+    def test_recency_replay_marks_substituted_prefix_and_allows_new_filler(self):
+        self.events[3]["l1_pages"] = 1
+        self.events[-1]["rids"].append("old")
+        self.write("events", self.events)
+        case = trace(self.root, "x", 1, 2, substitute_prefix=True)
+        self.assertEqual(case["substituted_d_pages"], 1)
+        self.assertEqual(case["decode"][-1][-1], (False, 259, None))
+        validate(case, self.inputs)
+        path = self.root / "shape.json"
+        export_plan(path, {"case": case})
+        self.assertEqual(json.loads(path.read_bytes())["case"]["substituted_d_pages"], 1)
+
+    def test_first_turn_can_have_two_physical_sources(self):
+        ids = ("a", "b", "c")
+        self.write("results", [dict(request_id=r, client_id=r+"-0", turn=0, input_tokens=i*256+256,
+                                    input_sha256=r, output_token_ids=[55]) for i, r in enumerate(ids)])
+        events = []
+        for i, r in enumerate(ids):
+            for j in range(i+1):
+                events.append(dict(kind="cache_ref", role="P", rid=r, page=j, version=1,
+                                   action="allocate" if i == j else "hit"))
+            events.append(dict(kind="cache_lookup", role="P", rid=r, l1_pages=i, l2_pages=0))
+            events.append(dict(kind="prefill_step", start_s=i, rid=r, start=i*256, tokens=256))
+        self.write("events", events)
+        case = trace(self.root, "c", 0, 0, shared_source=True)
+        self.assertEqual([row["digest"] for row in case["turns"]], list(ids))
+        validate(case, {r: [1] * (i*256+256) for i, r in enumerate(ids)})
+        events[3]["version"] = 2  # The second source no longer inherited the same page.
+        self.write("events", events)
+        with self.assertRaisesRegex(ValueError, "physical prefix"):
+            trace(self.root, "c", 0, 0, shared_source=True)
+
     def test_headroom_pair_stops_at_first_different_token(self):
         original = self.root
         rows = [json.loads(x) for x in (original / "results.jsonl").read_text().splitlines()]
