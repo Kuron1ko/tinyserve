@@ -18,6 +18,7 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts import analyze_v2_polling
 from scripts.analyze_v2_prefetch import Prefetch
 from scripts.audit_v2_runs import audit_round, read, records
 from scripts.compare_v2_latency import DEFAULT, HIGHER, METRICS, aggregate
@@ -110,7 +111,7 @@ def traffic(events, *, grants=None):
     return counts
 
 
-def inspect_run(folder, run, reference, *, demand_only=False):
+def inspect_run(folder, run, reference, *, demand_only=False, poll_pages=None):
     summary = read(folder / "results.summary.json")
     client = {k: v for k, v in summary["config"].items() if k != "output"}
     identity = (summary["workload"], summary["slo"], client)
@@ -135,8 +136,11 @@ def inspect_run(folder, run, reference, *, demand_only=False):
         if row["request_id"] not in grants:
             raise ValueError(f"Missing confirmed D lookup in {folder}")
         requests[row["client_id"]] = dict(grants[row["request_id"]], ttft_ms=times[0] * 1000)
-    return dict(traffic=dict(counts), outputs=outputs, grants=requests, itl_p50_ms=median(gaps),
-                **{k: run[k] for k in KEYS if k != "itl_p50_ms"})
+    result = dict(traffic=dict(counts), outputs=outputs, grants=requests, itl_p50_ms=median(gaps),
+                  **{k: run[k] for k in KEYS if k != "itl_p50_ms"})
+    if poll_pages is not None:
+        result["polling"] = analyze_v2_polling.probe(folder, poll_pages, run["itl_p99_ms"])
+    return result
 
 
 def request_summary(seeds, off, on):
@@ -196,8 +200,11 @@ def summarize(seeds, *, repeated=True):
             matches[key] += sum(x[c] == y[c] for c in x)
         for row in rows:
             del row["outputs"]
-    return dict(metrics=metrics, greedy_matches=dict(matches), totals=totals, seeds=seeds,
-                request_summary=request_summary(seeds, off, on))
+    report = dict(metrics=metrics, greedy_matches=dict(matches), totals=totals, seeds=seeds,
+                  request_summary=request_summary(seeds, off, on))
+    if any("polling" in r for rows in seeds.values() for r in rows):
+        report["polling"] = analyze_v2_polling.summary(seeds, repeated=repeated)
+    return report
 
 
 def layout(report, versions):
@@ -206,7 +213,7 @@ def layout(report, versions):
     return [(report["devices"], sorted(report["versions"][versions[0]]["seeds"]))]
 
 
-def analyze(blocks, suite="gpu", versions=DEFAULT):
+def analyze(blocks, suite="gpu", versions=DEFAULT, *, poll_pages=None):
     """Use the existing paired plan, settings, greedy and physical card checks in both orders."""
     def paired(i, j):
         pairs = [(block[i], block[j]) for block in blocks]
@@ -237,7 +244,8 @@ def analyze(blocks, suite="gpu", versions=DEFAULT):
                 folders = [root / run["directory"] for root, run in zip(block, runs)]
                 check_sequence([read(f / "run.json") for f in folders])
                 reference = {}
-                seeds[seed] = [inspect_run(f, run, reference) for f, run in zip(folders, runs)]
+                seeds[seed] = [inspect_run(f, run, reference, poll_pages=poll_pages)
+                               for f, run in zip(folders, runs)]
         result[variant] = summarize(seeds)
     adjacent = {}
     for a, b in zip(versions, versions[1:]):
@@ -252,7 +260,7 @@ def analyze(blocks, suite="gpu", versions=DEFAULT):
                 versions=result, adjacent=adjacent)
 
 
-def analyze_demand(roots, versions=DEFAULT):
+def analyze_demand(roots, versions=DEFAULT, *, poll_pages=None):
     """Same host, matched arms per seed. No speculative promotions on either worker."""
     pairs = [(root, root) for root in roots]
     report = compare(*pairs[0], "demand{seed}off", "demand{seed}on", versions, [FLAG], also_pairs=pairs[1:])
@@ -277,7 +285,7 @@ def analyze_demand(roots, versions=DEFAULT):
                     a, b = b, a
                 check_sequence([a, b], (seed % 2, 1 - seed % 2))
                 reference = {}
-                seeds[seed] = [inspect_run(f, run, reference, demand_only=True)
+                seeds[seed] = [inspect_run(f, run, reference, demand_only=True, poll_pages=poll_pages)
                                for f, run in zip(folders, runs)]
         result[variant] = summarize(seeds, repeated=False)
     adjacent = {}
@@ -297,13 +305,21 @@ def main(argv=None):
     mode.add_argument("--block", nargs=4, type=Path, action="append", metavar=("ON1", "OFF1", "OFF2", "ON2"))
     mode.add_argument("--demand", nargs="+", type=Path, metavar="ROOT")
     parser.add_argument("--suite")
+    parser.add_argument("--poll-pages", type=int, help="Offline D polling sensitivity after N physical demand copies")
     parser.add_argument("--versions", nargs="+", default=DEFAULT)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.demand and args.suite:
         parser.error("--demand requires the predefined demand{seed}off/on suites")
-    report = (analyze_demand(args.demand, args.versions) if args.demand
-              else analyze(args.block, args.suite or "gpu", args.versions))
+    if args.poll_pages is not None and args.poll_pages < 1:
+        parser.error("--poll-pages must be positive")
+    report = (analyze_demand(args.demand, args.versions, poll_pages=args.poll_pages) if args.demand
+              else analyze(args.block, args.suite or "gpu", args.versions, poll_pages=args.poll_pages))
+    if args.poll_pages is not None:
+        report["poll_pages"] = args.poll_pages
+        report["poll_model"] = ("Offline only. Shift D emission at first eligible in-group pin, keeping later "
+                                "batches fixed. Delay keys are assumed ms past runner_end, not GPU timings. "
+                                "Client delivery delays held constant subject to in-order delivery.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if args.demand:
