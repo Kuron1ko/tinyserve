@@ -66,6 +66,14 @@ def plans(frozen):
         suites.append(dict(name=name, variants=["B", "C1", "C"], seeds=[0], first_turn_only=True,
                            roots_file=roots, settings=dict(gpu_pages_d=cap), **arrival))
     files["artifacts/plans/hold23.json"] = dict(base, suites=suites)
+    # Relock the 27-page common prefix under pressure. Repeat both the
+    # independent and subtree selectors on the same GPU pair and graph.
+    shared = next(s for s in suites if s["name"].startswith("shared27_"))
+    files["artifacts/plans/relock01.json"] = dict(
+        base, url="http://127.0.0.1:19001", cache_event_batch=32,
+        settings=dict(base["settings"], overlap_schedule=1, retain_warm_pages=1,
+                      history_warmup_pages=192, async_history=0, reuse_evicted_pages=0),
+        suites=[dict(shared, variants=["B", "C"], seeds=list(range(5)))])
     for label, port, indices in (("confirm01", 8110, (0, 1, 4)), ("confirm23", 8111, (2, 3))):
         more = [dict(suites[i], variants=["C", "B"], seeds=[1, 2, 3, 4]) for i in indices]
         files[f"artifacts/plans/{label}.json"] = dict(base, url=f"http://127.0.0.1:{port}", suites=more)

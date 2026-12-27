@@ -79,7 +79,16 @@ def optimization_plans(expansion, limited):
         ]
         return plan
 
+    def overlap(port, seeds, order):
+        return history(port, seeds, order, async_history=0, retain_warm_pages=1,
+                       reuse_evicted_pages=0, overlap_schedule=1)
+
     return {
+        "olchain01": overlap(18801, [0, 1, 2], "A B0 B C D"),
+        "olstage01": overlap(19201, SEEDS, "B0 B"),
+        "olchain23": overlap(18823, [3, 4], "C D A B0 B"),
+        "olreturn23": dict(overlap(18923, SEEDS, "C D"),
+                           roots_file="artifacts/plans/revisit_holdout.roots"),
         "dual01": decode_controls(18701, [0, 1, 2]),
         "dual23": decode_controls(18723, [3, 4, 5]),
         "demand01": demand(8110, [0, 1, 2], "A B0 B C D"),
