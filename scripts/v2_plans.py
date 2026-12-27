@@ -133,6 +133,11 @@ def optimization_plans(expansion, limited):
             # Static kernels are captured at launch. Restart the server for
             # each arm and alternate arm order between the two card pairs.
             rope[f"rope{tag}{suffix}"] = dict(staged(port, seeds, order), fused_rope=value)
+        # Diagnostic only. Two 16K contexts worth of D pages, keeping the
+        # existing floor and all other limits identical for A and B0.
+        capacity = staged(port + 300, seeds, "A B0" if suffix == "01" else "B0 A")
+        capacity["settings"]["gpu_pages_d"] = 128
+        rope[f"ropeCapacity{suffix}"] = dict(capacity, fused_rope=1)
     return {
         **rope,
         "ropeReturn23": dict(staged(20323, SEEDS, "C D"), fused_rope=1,

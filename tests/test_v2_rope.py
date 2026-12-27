@@ -23,6 +23,10 @@ class FusedOptions(unittest.TestCase):
                 check_fused_rope(plan, {"fused_rope": value})
                 with self.assertRaisesRegex(ValueError, "fused_rope"):
                     check_fused_rope(plan, {"fused_rope": 1 - value})
+            diagnostic = plans[f"ropeCapacity{suffix}"]
+            self.assertEqual(diagnostic["fused_rope"], 1)
+            self.assertEqual(diagnostic["settings"], dict(plan["settings"], gpu_pages_d=128))
+            self.assertEqual({j["variant"] for j in jobs(diagnostic)}, {"A", "B0"})
         check_fused_rope({}, {})
         with self.assertRaisesRegex(ValueError, "fused_rope"):
             check_fused_rope({"fused_rope": 1}, {})
