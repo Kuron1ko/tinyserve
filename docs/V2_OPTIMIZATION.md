@@ -601,6 +601,130 @@ python scripts/analyze_v2_intervals.py "$a" "$b" --versions B0 --output "$o/dual
 
 [实验计划生成器](../scripts/v2_plans.py)将三组分别命名为 `b`、`o`、`p` 加种子编号。[任务分析](../scripts/analyze_v2_decode_tasks.py)给出逐轮首段与后续 ITL、提前提交批数、未来 token 引用行数及历史页搬运任务大小。只统计 D 端 `bytes > 0` 的 `cache_move`。多页任务中按页分摊 `copy_submit_ms` 和 `worker_submit_ms`，逐页保留从提交到控制器观察完成的时长。后者有重叠，不能求和当成设备忙碌时间。
 
+## 重叠调度下的逐版复测
+
+使用 [9cce3b2](https://github.com/Kuron1ko/tinyserve/commit/9cce3b23f9a2a14241b44f9b4e10373fed10e288) 的服务，五个版本都开启重叠调度，保持逐页搬运，压力因子 1.2，历史预取深度 2，预热并复用主存缓冲，关闭原页复用、独立提交线程和额外抢占等待代价。其余配置与上节相同。主负载每轮 12 个根会话、57 个请求，五个种子，按种子轮换每个版本的执行顺序。25 轮共 1,425 个请求全部成功，核验 115,725 个 token，交接与请求完整性审计无异常。
+
+表内为逐种子的配对变化率中位数。吞吐上升为改善，其余指标下降为改善。单行七项指标都来自同一批配对。
+
+| 对照 | 吞吐 | TTFT 均值 / P99 | ITL 均值 / P99 | TPOT 均值 / P99 |
+| --- | ---: | ---: | ---: | ---: |
+| A → B0（V2.0） | +2.43% | −5.67% / −4.16% | +0.95% / −1.60% | +0.17% / +0.50% |
+| B0 → B（V2.1） | −0.92% | −19.80% / **+17.38%** | −0.03% / +2.40% | −0.06% / +0.40% |
+| B → C（V2.2） | +1.27% | +3.78% / −0.47% | −0.29% / +2.53% | −0.28% / +0.74% |
+| C → D（V2.3） | −0.82% | +2.02% / −2.44% | +0.09% / −3.55% | −0.38% / −1.95% |
+
+- **V2.0** 的平均 TTFT 从 866.29 降到 812.80 ms，五对都下降。分层缓存和 GPU 对照的首段都容易落入尾部。每轮最慢的 46 个客户端间隔中，五轮累计 A 有 181/230 个是首到次 token，B0 有 189/230 个。B0 的 189 个里有 187 个在首 token 发出时已有两批未回报。
+- **V2.1** 的平均 TTFT 五对都下降，P99 五对都上升。285 个请求中有 121 个暂存到主存。每轮选客户端 TTFT 最慢的两个，10 个全走了暂存。按这 10 条请求分别取阶段中位数，等待升回 GPU 约 476 ms，分配目标页后至提交约 18 ms。种子 3 的 `e0d3…` 编号末尾为 `-6` 的请求等了约 1,995 ms，搬回到提交只有约 15 ms。仅加速拷贝无法消除主要等待。
+- **V2.2** 在该负载没有触发抢占。主组的吞吐变化不能当作抢占收益。实际触发抢占的共享前缀对照见下节。
+- **V2.3** 的主组 ITL P99 有四对改善，幅度未过 5%。另在相同配置、相同卡对下跑独立回访组 C/D 各 5 轮，850/850 请求成功。七项依次为 −0.30%、+2.52% / +0.76%、+0.30% / +3.86%、−0.17% / +1.52%。同会话可复用的 6,215 个整页里，P 确认命中 4,648 → 4,636，D 确认命中 1,979 → 1,964。现有数据不足以宣称回访评分有稳定收益。
+
+### 共享前缀恢复时跳过无效重锁
+
+[实现 eaa3c02](https://github.com/Kuron1ko/tinyserve/commit/eaa3c0234584c3bfab51484d624b581d7e80e400) 用于 B、C1、C、D。被抢占请求恢复时，若已锁住一段共享前缀但其余页仍申请失败，先释放试探引用，再记录当时的缓存版本、生成位置和缺口。下轮仍按原优先级选恢复者。仅当同一请求位置与缓存版本没变、没有空闲历史页或在途工作且空闲物理页仍不足时，复用缺口并跳过重复锁定。没有保存物理页号。页表、引用、位置或水位状态变化就重新查树，预取预算仍能看到队首的真实缺口。
+
+用冻结扩页组 `shared27_gap1216` 在同一套 GPU 0/1 先跑旧版、后跑新版，各 10 轮。两条请求共享 27 页，D 池 52 页，headroom 与扩页保底均为 0。使用相同的重叠调度开关和五个种子，B/C 顺序轮换。基于 `preempt_done` 到 `recover` 间的页号、代次和引用事件，统计锁住后又全部释放的失败尝试。比较客户端请求身份、抢占对象、恢复次序、写回页数、成功重锁页数和输出，20 对请求全部一致。每组五轮各有 60 页写回，成功恢复 135 个前缀页。
+
+| 同一版本改动前后 | 失败重锁合计 | 抢占至下一 token 的停顿中位数 | ITL P99 中位数 | 吞吐变化 |
+| --- | ---: | ---: | ---: | ---: |
+| B | 436 → 10 | 855.72 → 771.37 ms（−9.32%） | 10.14 → 9.48 ms（−5.40%） | +1.09% |
+| C | 435 → 10 | 856.70 → 767.83 ms（−10.30%） | 10.14 → 9.35 ms（−7.08%） | +1.18% |
+
+B 和 C 的停顿及 ITL P99 都是五对同向。改进来自两版共用的恢复路径。这一小组反复使用同一对共享前缀请求，且旧版先跑，适合说明压力下的机制开销，不能外推到所有多轮对话。
+
+### 准入重试时重新检查零命中
+
+[修复 4c5c6d7](https://github.com/Kuron1ko/tinyserve/commit/4c5c6d772a7b282baa8918aab7b8f150ad6d0777) 适用于 V2 的 D 端。首次查找可能在高水位下返回零命中，之后即使有页可提升，队首也会沿用过期的结果。现在只在准入状态变化时丢弃零命中结果并重新探测，状态不变时仍重试落点选择。对同一请求只计一次会话访问和正式命中。[单元测试](../tests/test_v2_lookup_retry.py)覆盖了 10 页中有 9 页被占用、CPU 上有 2 页可恢复的场景。资源释放后，D 能确认 512 个前缀 token。
+
+在 GPU 0/1 上用同一修复后的服务运行 `olstage01`，比较 B0 和 B 各 5 轮，570/570 成功。吞吐 −0.26%，TTFT 均值 / P99 为 −17.27% / **+5.68%**，ITL 为 −0.36% / −3.65%，TPOT 为 −0.46% / +0.01%。B 仍有 4/5 对 TTFT P99 上升。这是修复后的版本对比，没有隔离修复本身的收益。
+
+### 交接前暂缓提前提交的对照
+
+在独立快照 `holdlook23` 做了 5 对 B0 实验。GPU 2/3、30 个根会话/秒、每轮 57 条请求，种子 0–4，交替开关。对直达 GPU 且剩余 1–1,024 个 token 尚未收完的请求，临时限制 D 最多一批在途，空出来立即提交。未延迟等待 KV。570 条请求全部完成，逐请求贪心输出 277/285 对完全相同，未验证其余差异的来源。
+
+| 指标 | 关 → 开 | 逐种子变化率中位数 |
+| --- | ---: | ---: |
+| 首 token 发出时两批未回报 | 238/285 → 31/285 | 按请求计数 |
+| 首至次 token 间隔 P99 | 27.33 → 22.96 ms | −12.07% |
+| ITL P99 | 16.82 → 14.90 ms | −10.95% |
+| TTFT P99 | 2,329.59 → 2,492.23 ms | **+5.41%** |
+
+吞吐 −0.92%，TTFT 均值 +2.30%，ITL 均值 +0.68%，去掉首段后的 ITL P99 +2.78%，TPOT 均值 / P99 为 +0.33% / −3.08%。ITL P99 五对均改善，TTFT P99 五对均恶化，最差种子升高 40.29%。按 5% 退化门槛不采用。服务维持原提前提交策略，只保留[交接分析工具](../scripts/analyze_v2_handoff.py)与实验记录。
+
+### 复用确定拒绝的准入检查
+
+用 [acaecc5](https://github.com/Kuron1ko/tinyserve/commit/acaecc511e49566546203177b9ec74e684a94388) 对应的执行路径，保持重叠调度，启用 `reuse_staging_refusal=1`，不启用预取保护。与 `olchain` 相同的种子、卡对和顺序。25 轮共 1,425/1,425 成功，核验 115,725 个 token 和 1,425 次授权。下面比较同一个新构建下的**相邻版本**。各列都是同种子相对变化率的中位数。
+
+| 对照 | 吞吐 | TTFT 均值 / P99 | ITL 均值 / P99 | TPOT 均值 / P99 |
+| --- | ---: | ---: | ---: | ---: |
+| A → B0 | +0.98% | −2.71% / **+9.93%** | +0.39% / −1.40% | +0.11% / −0.51% |
+| B0 → B | +1.75% | −11.27% / **+13.78%** | −1.16% / −2.07% | −1.09% / −1.57% |
+| B → C | −1.85% | −10.63% / −6.37% | −0.31% / +2.38% | +0.21% / −0.20% |
+| C → D | −1.26% | **+6.45% / +6.73%** | +0.02% / −0.82% | −0.16% / −0.33% |
+
+从 `olchain` 到 `retryChain`，D 正式确认前的试探锁定再释放从 87,597 降到 25,979 页次。两批之间还有重锁与零命中修复，且未交错运行，不能将 70.3% 的差异归给开关。主组未发生抢占，不应将 B → C 的 TTFT 改善归给抢占选择。**尚未达到所有相邻版本无明显退化的目标。** 完整剖析和控制变量验证见[性能审查](V2_PERFORMANCE_REVIEW.md)。
+
+### 复算重叠调度、回访与恢复重试
+
+先按[实验规程](V2_PROTOCOL.md)准备冻结输入、SLO、`limited.json` 和 `expansion.json`。从当前版本生成计划后，将相同的数据和计划供对应服务快照读取。不要混用不同构建的回放结果。下列命令使用 Linux Bash，均从仓库根目录执行。
+
+```bash
+set -eu
+python scripts/v2_plans.py --optimization
+python scripts/v2_revisit.py
+python scripts/v2_growth.py
+o=artifacts/opt
+mkdir -p "$o/out"
+
+# 主对照和独立回访使用 9cce3b2 的服务。
+python scripts/v2_series.py --config artifacts/plans/olchain01.json \
+    --devices 0,1 --root "$o/out/olchain01" &
+p01=$!
+python scripts/v2_series.py --config artifacts/plans/olchain23.json \
+    --devices 2,3 --root "$o/out/olchain23"
+python scripts/v2_series.py --config artifacts/plans/olreturn23.json \
+    --devices 2,3 --root "$o/out/olreturn23"
+wait "$p01"
+
+# 依次在 9cce3b2 与 eaa3c02 的服务快照下执行，第二次改为 relockFast01。
+run=relockBase01
+python scripts/v2_series.py --config artifacts/plans/relock01.json \
+    --devices 0,1 --root "$o/out/$run"
+
+# 以下复查使用 4c5c6d7 的服务。
+python scripts/v2_series.py --config artifacts/plans/olstage01.json \
+    --devices 0,1 --root "$o/out/olstage01"
+
+# 切回最新版本做离线核对，所有输出和矩阵按目录名归集。
+a="$o/out/olchain01"
+b="$o/out/olchain23"
+for run in olchain01 olchain23 olreturn23 relockBase01 relockFast01 olstage01; do
+    python scripts/audit_v2_runs.py "$o/out/$run"
+done
+python scripts/compare_v2_latency.py "$a" "$b" --merge-seeds --suites gpu \
+    --versions A B0 B C D --output "$o/olchain-report.json"
+python scripts/analyze_v2_handoff.py "$a" "$b" --versions A B0 B C D \
+    --output "$o/olchain-handoff.json"
+python scripts/analyze_v2_prefetch.py "$a" "$b" --versions A B0 B C D \
+    --output "$o/olchain-prefetch.json"
+python scripts/compare_v2_latency.py "$o/out/olreturn23" --versions C D --output "$o/olreturn-report.json"
+python scripts/analyze_v2_prefix_gap.py "$o/out/olreturn23" --output "$o/olreturn-gap.json"
+python scripts/compare_v2_relock.py "$o/out/relockBase01" "$o/out/relockFast01" \
+    --output "$o/relock.json"
+python scripts/compare_v2_latency.py "$o/out/olstage01" --versions B0 B --output "$o/olstage-report.json"
+
+# 同一新构建，两个卡对可并行。保证同一卡对无其他负载。
+for pair in 01 23; do
+    python scripts/v2_series.py --config "artifacts/plans/retryChain$pair.json" \
+        --devices "${pair:0:1},${pair:1:1}" --root "$o/out/retryChain$pair" &
+done
+wait
+python scripts/compare_v2_latency.py "$o/out/retryChain01" "$o/out/retryChain23" \
+    --merge-seeds --suites gpu --versions A B0 B C D --output "$o/retryChain-report.json"
+python scripts/analyze_v2_prefetch.py "$o/out/retryChain01" "$o/out/retryChain23" \
+    --versions A B0 B C D --output "$o/retryChain-prefetch.json"
+```
+
 ## 复算入口
 
 ### 从冻结数据重建

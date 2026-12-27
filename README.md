@@ -6,6 +6,7 @@
 
 | 需要了解的内容 | 入口 |
 | --- | --- |
+| CPU/GPU 同步、缓存抖动、调度和输出链路的实测审查 | [V2 全链路性能审查](docs/V2_PERFORMANCE_REVIEW.md) · [优化与对照记录](docs/V2_OPTIMIZATION.md) |
 | 250 轮正式对照与扩页、预取诊断的结论 | [V2.0–V2.3 实验报告](docs/V2_EXPERIMENTS.md) |
 | V2 分阶段任务、对照组和指标计算方式 | [V2 开发计划表](docs/PD_V2_PLAN.md) |
 | 数据准备、基准入口与配对回放 | [多轮回放手册](docs/AGENTIC_REPLAY.md) |
