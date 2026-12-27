@@ -166,8 +166,28 @@ class PageTransfers:
             raise RuntimeError("Failed to submit a history transfer") from self._failure
 
     def submit_history(self, page, host, *, to_host):
+        return self._submit(self.copy, page, host, to_host)
+
+    def submit_history_batch(self, pages, hosts, *, to_host):
+        """One FIFO entry and one completion fence for a same-direction run.
+
+        The controller may reuse the input lists as soon as this returns.
+        Keep each page's layout, host allocation and actual DMA unchanged.
+        """
+        pages, hosts = tuple(pages), tuple(hosts)
+        if not pages or len(pages) != len(hosts):
+            raise ValueError("Expected equally many nonempty history pages and host buffers")
+        if min(pages) <= 0 or max(pages) >= self.caches[0].shape[1]:
+            raise IndexError("History page outside physical pool")
+        if len(set(pages)) != len(pages):
+            raise ValueError("Duplicate history page")
+        if to_host and len({host.data_ptr() for host in hosts}) != len(hosts):
+            raise ValueError("Duplicate history destination buffer")
+        return self._submit(self._copy_history_batch, pages, hosts, to_host)
+
+    def _submit(self, operation, pages, hosts, to_host):
         if self._pool is None:
-            return self.copy(page, host, to_host=to_host)
+            return operation(pages, hosts, to_host=to_host)
         # A controller metadata slot and a GPU page stay leased for every
         # outstanding move. Their counts bound this single FIFO.
         ready = None
@@ -180,7 +200,7 @@ class PageTransfers:
                 started = time.monotonic()
                 if ready is not None:
                     self.stream.wait_event(ready)
-                event = self.copy(page, host, to_host=to_host, producer_ready=ready is not None)
+                event = operation(pages, hosts, to_host=to_host, producer_ready=ready is not None)
                 return event, queued, started, time.monotonic()
             except BaseException as exc:
                 self._failure = exc
@@ -192,31 +212,43 @@ class PageTransfers:
         return torch.empty(self.shape, device="cpu", dtype=self.dtype, pin_memory=self.stream is not None)
 
     @torch.inference_mode()
+    def _copy_history_batch(self, pages, hosts, *, to_host, producer_ready=False):
+        stream = self.stream
+        if to_host and stream is not None and not producer_ready:
+            stream.wait_stream(torch.cuda.current_stream(self.caches[0].device))
+        with torch.cuda.stream(stream):
+            for page, host in zip(pages, hosts):
+                self._copy_page(page, host, to_host=to_host, stream=stream)
+            # All gathers, scatters and copies use this one ordered stream.
+            return stream.record_event() if stream is not None else Done()
+
+    @torch.inference_mode()
     def copy(self, page: int, host: torch.Tensor, *, to_host: bool, stream=None, producer_ready=False):
         stream = self.stream if stream is None else stream
         if to_host and stream is not None and not producer_ready:
             stream.wait_stream(torch.cuda.current_stream(self.caches[0].device))
         with torch.cuda.stream(stream):
-            if self.copier is not None:
-                # A stream handle may be recycled across workers. Two callers
-                # can interleave gather/DMA pairs even on the very same stream.
-                key = threading.get_ident(), stream.cuda_stream
-                if key not in self._scratch:
-                    self._scratch[key] = self.caches[0].new_empty(self.shape)
-                buffer = self._scratch[key]
-                if to_host:
-                    self.copier.copy_page(page, buffer, gather=True)
-                    host.copy_(buffer, non_blocking=True)
-                else:
-                    buffer.copy_(host, non_blocking=True)
-                    self.copier.copy_page(page, buffer, gather=False)
-                return stream.record_event()
-            for layer, pool in enumerate(self.caches):
-                for slot in range(2):
-                    cpu = host[layer, slot]
-                    gpu = pool[slot, page]
-                    dst, src = (cpu, gpu) if to_host else (gpu, cpu)
-                    dst.copy_(src, non_blocking=True)
-            if stream is None:
-                return Done()
-            return stream.record_event()
+            self._copy_page(page, host, to_host=to_host, stream=stream)
+            return stream.record_event() if stream is not None else Done()
+
+    def _copy_page(self, page, host, *, to_host, stream):
+        if self.copier is not None:
+            # A stream handle may be recycled across workers. Two callers
+            # can interleave gather/DMA pairs even on the very same stream.
+            key = threading.get_ident(), stream.cuda_stream
+            if key not in self._scratch:
+                self._scratch[key] = self.caches[0].new_empty(self.shape)
+            buffer = self._scratch[key]
+            if to_host:
+                self.copier.copy_page(page, buffer, gather=True)
+                host.copy_(buffer, non_blocking=True)
+            else:
+                buffer.copy_(host, non_blocking=True)
+                self.copier.copy_page(page, buffer, gather=False)
+            return
+        for layer, pool in enumerate(self.caches):
+            for slot in range(2):
+                cpu = host[layer, slot]
+                gpu = pool[slot, page]
+                dst, src = (cpu, gpu) if to_host else (gpu, cpu)
+                dst.copy_(src, non_blocking=True)

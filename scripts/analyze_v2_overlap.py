@@ -105,6 +105,8 @@ def read_events(folder):
     with (folder / "events.jsonl").open("rb") as f:
         events = [e for e in map(json.loads, f) if e.get("role") == "D"]
     batches = [e for e in events if e["kind"] == "decode_batch"]
+    if any("batch_id" in e for e in batches):
+        raise ValueError("Nsight phase attribution requires serial Decode. Disable overlap scheduling.")
     steps = [e for e in events if e["kind"] == "decode_step" and "runner_end" in e]
     moves = [e for e in events if e["kind"] == "cache_move" and e["bytes"]]
     if not batches or len(batches) != len(steps) or not moves:

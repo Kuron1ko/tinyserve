@@ -26,8 +26,45 @@ def save(path, obj):
     temporary.replace(path)
 
 
+def matrix_overlap(config):
+    """Whether any suite needs the overlap path prepared at launch."""
+    suites = config.get("suites", [])
+    if "overlap_schedule" in config or any("overlap_schedule" in s for s in suites):
+        raise ValueError("Put overlap_schedule under settings or suite.settings")
+    default = config.get("settings", {}).get("overlap_schedule", 0)
+    flags = [s.get("settings", {}).get("overlap_schedule", default) for s in suites]
+    if any(type(flag) is not int or flag not in (0, 1) for flag in [default, *flags]):
+        raise ValueError("overlap_schedule must be 0 or 1")
+    if any(flag and "V1" in s.get("variants", ()) for flag, s in zip(flags, suites)):
+        raise ValueError("overlap_schedule requires V2 and cannot run on V1")
+    enabled = any(flags) if suites else bool(default)
+    # Standalone matrix runs can target a pre-existing graph server whose
+    # execution mode is validated by the reset endpoint.
+    if enabled and (("decode_execution" in config and config["decode_execution"] != "graph")
+                    or config.get("attention_backend") == "torch"):
+        raise ValueError("overlap_schedule requires graph decode and graph-compatible attention")
+    return enabled
+
+
+def matrix_history_pages(config):
+    """Validate the per-suite transfer limit and warm up the largest requested group."""
+    suites = config.get("suites", [])
+    key = "history_batch_pages"
+    if key in config or any(key in s for s in suites):
+        raise ValueError("Put history_batch_pages under settings or suite.settings")
+    default = config.get("settings", {}).get(key, 1)
+    sizes = [s.get("settings", {}).get(key, default) for s in suites]
+    if any(type(n) is not int or n < 1 for n in [default, *sizes]):
+        raise ValueError("history_batch_pages must be a positive integer")
+    if any(n > 1 and "V1" in s.get("variants", ()) for n, s in zip(sizes, suites)):
+        raise ValueError("history_batch_pages > 1 requires V2 and cannot run on V1")
+    return max(sizes, default=default)
+
+
 def jobs(config):
     seen = set()
+    overlap = matrix_overlap(config)
+    history_pages = matrix_history_pages(config)
     for suite in config["suites"]:
         name = suite["name"]
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) or name in seen:
@@ -42,6 +79,12 @@ def jobs(config):
         if suite.get("write_slo") and (variants != ["B0"] or len(seeds) != 1):
             raise ValueError("Fit one B0 calibration run per SLO file")
         settings = {**config.get("settings", {}), **suite.get("settings", {})}
+        # Reset inherits launch defaults. Do not let a warmup with overlap
+        # enabled turn it on in a paired suite that omitted the flag.
+        if overlap and "V1" not in variants:
+            settings.setdefault("overlap_schedule", 0)
+        if history_pages > 1 and "V1" not in variants:
+            settings.setdefault("history_batch_pages", 1)
         if "V1" in variants and (variants != ["V1"] or settings
                                  or not suite.get("first_turn_only", True)):
             raise ValueError("V1 requires a separate first-turn run with no reset settings")

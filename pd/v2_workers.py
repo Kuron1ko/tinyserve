@@ -9,6 +9,7 @@ from math import ceil
 import torch
 
 from serve import Request, SamplingParams, ScheduledRequest
+from .overlap import OverlapSchedule
 from .policy import PrefillJob
 from .transport import unpack_pages
 from .worker import PrefillWorker, DecodeWorker, drain
@@ -34,6 +35,7 @@ class CacheWorker:
             weighted=c.variant == "D", epsilon=c.revisit_epsilon, emit=self.event,
             page_copier=getattr(self, "page_copier", None),
             retain_warm_pages=bool(c.retain_warm_pages),
+            history_batch_pages=c.history_batch_pages if self.rank and c.variant != "A" else 1,
             reuse_evicted_pages=bool(self.rank and c.reuse_evicted_pages and c.variant != "A"),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
         if self.rank and c.async_history and c.variant != "A":
@@ -194,6 +196,7 @@ class V2Decode(CacheWorker, DecodeWorker):
 
     def new_policy(self):
         self.stalls = StallTracker(self.cfg.recovery_slots if self.cfg.variant in ("C1", "C", "D") else 0)
+        self.overlap = OverlapSchedule() if self.cfg.overlap_schedule else None
         self.decision_id = 0
         self.t_step, self.t_out = 1., 1.
         self.decision = None
@@ -748,20 +751,36 @@ class V2Decode(CacheWorker, DecodeWorker):
             return floor + max(0, job["target"] - len(job["req"].block_ids))
         return floor
 
+    def take_decode_batch(self, result):
+        if self.overlap is not None:
+            return self.overlap.complete(self, result)
+        return super().take_decode_batch(result)
+
+    def enter_decode(self, rid, events):
+        job = self.jobs[rid]
+        if job["needs_import_wait"]:
+            events.append(job["ready_event"])
+            job["needs_import_wait"] = False
+        if not job["entered"]:
+            self.state(rid, "first_decode")
+            self.occupancy(job, 0, "first_decode")
+            job["entered"] = True
+
+    def prefetch_waiting(self):
+        if self.waiting:
+            self.kv.prefetch([self.jobs[r]["req"] for r in list(self.waiting)[:self.cfg.prefetch_k]],
+                             self.cfg.prefetch_k, reserved=self.prefetch_reserved())
+
     def submit(self):
+        if self.overlap is not None:
+            return self.overlap.submit(self)
         batch, events = [], []
         for rid in self.decoding:
             job = self.jobs[rid]
             req = job["req"]
             if req.num_computed_tokens >= len(req.block_ids)*self.block:
                 continue
-            if job["needs_import_wait"]:
-                events.append(job["ready_event"])
-                job["needs_import_wait"] = False
-            if not job["entered"]:
-                self.state(rid, "first_decode")
-                self.occupancy(job, 0, "first_decode")
-                job["entered"] = True
+            self.enter_decode(rid, events)
             batch.append(ScheduledRequest(req, req.num_computed_tokens, 1))
             if len(batch) == min(self.cfg.max_num_seqs, self.cfg.max_batched_tokens):
                 break
@@ -771,9 +790,7 @@ class V2Decode(CacheWorker, DecodeWorker):
             self.forward_start = time.monotonic()
             self.executor.submit(batch, dict(decoding=len(self.decoding), not_selected=len(self.decoding)-len(batch),
                 wait_reserve=len(self.waiting), wait_expand=0, free_kv_blocks=self.kv.num_free), events)
-            if self.waiting:
-                self.kv.prefetch([self.jobs[r]["req"] for r in list(self.waiting)[:self.cfg.prefetch_k]],
-                                 self.cfg.prefetch_k, reserved=self.prefetch_reserved())
+            self.prefetch_waiting()
 
     def control_loop(self):
         self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
@@ -807,6 +824,8 @@ class V2Decode(CacheWorker, DecodeWorker):
                 if self.inflight:
                     if not self.retracted:
                         self.admit(now)
+                        if self.overlap is not None:
+                            self.submit()
                 else:
                     if self.expand():
                         self.admit(now)
@@ -815,7 +834,8 @@ class V2Decode(CacheWorker, DecodeWorker):
             self.metrics(wait_reserve=len(self.waiting), wait_promote=len(self.staged),
                          wait_expand=sum(j["expanding"] for j in self.jobs.values()),
                          retracted=len(self.retracted), decoding=len(self.decoding),
-                         forward_inflight=len(self.inflight), pending_imports=len(self.imports))
+                         forward_inflight=len(self.inflight), pending_imports=len(self.imports),
+                         **(self.overlap.metrics() if self.overlap is not None else {}))
             poll = (self.imports or self.decode_result is not None or self.kv.pending or self.decision
                     or any(j["pending_copy"] for j in self.jobs.values()))
             self.wakeup.wait(.0005 if poll else .01)

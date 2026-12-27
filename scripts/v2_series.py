@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.run_v2_matrix import jobs, next_attempt, read, run
+from scripts.run_v2_matrix import jobs, matrix_history_pages, matrix_overlap, next_attempt, read, run
 
 
 def decode_mode(config):
@@ -33,10 +33,13 @@ def decode_mode(config):
     mode = config.get("decode_execution", "eager")
     if mode not in ("eager", "graph"):
         raise ValueError("decode_execution must be eager or graph")
+    if matrix_overlap(config) and mode != "graph":
+        raise ValueError("overlap_schedule requires top-level decode_execution=graph")
+    matrix_history_pages(config)
     return mode
 
 
-def verify_warmup(client, mode, logdir):
+def verify_warmup(client, mode, logdir, overlap=False, history_pages=1):
     # Workers publish metrics periodically. A captured but unused graph is a
     # different experiment, even when the command and reset config say graph.
     for _ in range(10):
@@ -44,11 +47,14 @@ def verify_warmup(client, mode, logdir):
         workers = metrics["workers"]
         p, d = workers.get("P", {}), workers.get("D", {})
         if (p.get("decode_execution") == "eager" and d.get("decode_execution") == mode
+                and metrics.get("overlap_schedule", 0) == int(overlap)
+                and metrics.get("history_batch_pages", 1) == history_pages
                 and (mode == "eager" or d.get("decode_graph_replays", 0) > 0)):
             break
         time.sleep(.25)
     else:
-        raise RuntimeError(f"Expected P=eager and D={mode} after warmup, got {workers}")
+        raise RuntimeError(f"Expected P=eager and D={mode} after warmup, "
+                           f"overlap_schedule={int(overlap)}, history_batch_pages={history_pages}, got {metrics}")
     (logdir / "warmup_metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
 
 
@@ -56,6 +62,8 @@ def verify_warmup(client, mode, logdir):
 def server(config, devices, variant, logdir):
     """Only terminate the child started here. A failed bind must not reset another server."""
     mode = decode_mode(config)
+    overlap = matrix_overlap(config)
+    history_pages = matrix_history_pages(config)
     import httpx
     url = urlsplit(config["url"])
     if url.hostname != "127.0.0.1" or not url.port or url.scheme != "http":
@@ -75,6 +83,10 @@ def server(config, devices, variant, logdir):
            "--trace", str(trace)]
     if variant != "V1":
         cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
+        if overlap:
+            cmd += ["--overlap-schedule", "1"]
+        if history_pages > 1:
+            cmd += ["--history-batch-pages", str(history_pages)]
     (logdir/"command.json").write_text(json.dumps(dict(command=cmd, devices=devices, decode_execution=mode)))
     with (logdir / "server.log").open("w") as log:
         child = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
@@ -98,7 +110,7 @@ def server(config, devices, variant, logdir):
                     if result["usage"]["completion_tokens"] != 8:
                         raise ValueError("Incomplete warmup")
                 time.sleep(.5)
-                verify_warmup(client, mode, logdir)
+                verify_warmup(client, mode, logdir, overlap, history_pages)
             yield trace
         finally:
             if child.poll() is None:

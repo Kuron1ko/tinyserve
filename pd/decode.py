@@ -1,4 +1,4 @@
-"""One in-flight decode forward on a separate execution context/CUDA stream.
+"""Decode on a separate CUDA stream, with optional one-step V2 lookahead.
 
 The controller retains ownership of requests, page allocation, imports and token
 emission. It pins every submitted request until the returned CUDA event is ready.
@@ -84,10 +84,10 @@ class DecodeExecutor:
             self.profile = ForwardProfiler(self.cfg, "D", self.device)
         self.ready.set()
 
-    def submit(self, batch, queues, ready_events=()):
+    def submit(self, batch, queues, ready_events=(), *, overlap_ids=None, previous_tokens=None):
         if self.error or self.stopping.is_set() or (self.thread is not None and not self.thread.is_alive()):
             raise RuntimeError(self.error or "Decode executor exited")
-        self.tasks.put_nowait((batch, queues, tuple(ready_events)))
+        self.tasks.put_nowait((batch, queues, tuple(ready_events), overlap_ids, previous_tokens))
 
     @torch.inference_mode()
     def run(self):
@@ -106,17 +106,25 @@ class DecodeExecutor:
                         continue
                     if task is None:
                         break
-                    batch, queues, ready_events = task
+                    batch, queues, ready_events, overlap_ids, previous_tokens = task
                     for ready in ready_events:
                         stream.wait_event(ready)
                     start, cpu = time.monotonic(), time.thread_time()
-                    if self.profile:
+                    device_tokens = None
+                    if overlap_ids is not None:
+                        device_tokens, _ = self.runner.run(
+                            batch, overlap_ids=overlap_ids, previous_tokens=previous_tokens)
+                        # Fresh pinned storage belongs to this result until its
+                        # event completes. Do not synchronize the launch thread.
+                        tokens = torch.empty_like(device_tokens, device="cpu", pin_memory=True)
+                        tokens.copy_(device_tokens, non_blocking=True)
+                    elif self.profile:
                         tokens, _ = self.profile.run(self.runner, batch, queues)
                     else:
                         tokens, _ = self.runner.run(batch)
                     done = torch.cuda.Event()
                     done.record(stream)
-                    self.results.put(dict(tokens=tokens, done=done,
+                    self.results.put(dict(tokens=tokens, done=done, device_tokens=device_tokens,
                                           timing=dict(runner_start=start, runner_end=time.monotonic(),
                                                       runner_cpu_ms=(time.thread_time()-cpu)*1000)))
                 # Shutdown only. The controller must not tear down KV or CUDA

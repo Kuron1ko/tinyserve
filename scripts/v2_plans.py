@@ -67,7 +67,21 @@ def optimization_plans(expansion, limited):
         ]
         return plan
 
+    def decode_controls(port, seeds):
+        # Every arm appears first, second and third once on each GPU pair.
+        # b = baseline, o = one-step lookahead, p = four-page submission.
+        orders = ("bop", "opb", "pbo", "bpo", "pob", "obp")
+        plan = history(port, seeds, "B0", async_history=0, retain_warm_pages=1, reuse_evicted_pages=0)
+        plan["suites"] = [
+            dict(name=f"{mode}{seed}", variants=["B0"], seeds=[seed], rate=30,
+                 settings=dict(overlap_schedule=int(mode == "o"), history_batch_pages=4 if mode == "p" else 1))
+            for seed in seeds for mode in orders[seed]
+        ]
+        return plan
+
     return {
+        "dual01": decode_controls(18701, [0, 1, 2]),
+        "dual23": decode_controls(18723, [3, 4, 5]),
         "demand01": demand(8110, [0, 1, 2], "A B0 B C D"),
         "demand23": demand(8111, [3, 4], "C D A B0 B"),
         "warm01": warm(8110, [0, 1, 2], "A B0 B C D"),

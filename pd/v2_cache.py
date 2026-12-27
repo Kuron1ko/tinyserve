@@ -97,7 +97,8 @@ class RadixKV:
                  gpu_high=.95, gpu_low=.8, cpu_high=.95, cpu_low=.8,
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
-                 reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False):
+                 reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False,
+                 history_batch_pages=1):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -107,6 +108,9 @@ class RadixKV:
             raise ValueError("GPU pages exclude page zero and must fit the physical cache")
         if role not in ("P", "D") or not namespace or epsilon <= 0:
             raise ValueError("Expected a P/D role, namespace and positive epsilon")
+        if type(history_batch_pages) is not int or history_batch_pages < 1:
+            raise ValueError("history_batch_pages must be a positive integer")
+        self.history_batch_pages = history_batch_pages if role == "D" else 1
         self.role, self.history, self.weighted = role, history, weighted
         self.reuse_lookup_keys = reuse_lookup_keys
         self.reuse_evicted_pages = reuse_evicted_pages
@@ -474,12 +478,31 @@ class RadixKV:
         handle.node.pins -= 1
         self._refresh(handle.node)
 
-    def _move(self, node, *, out, reason):
+    def _rollback_move(self, node, out):
+        node.moving = ""
+        if out:
+            if self._host_pool is not None and node.host is not None:
+                self._host_pool.append(node.host)
+            node.host = None
+            self._outgoing.remove(node)
+            self._host.release(1)
+        else:
+            page = node.gpu
+            self._owner[page] = None
+            node.gpu = 0
+            # A partial prefix lookup may already hold a provisional hit.
+            self._unused(page)
+        self._changed(node)
+
+    def _move(self, node, *, out, reason, batch=None):
         """Reserve both ends until completion. A read of the immutable GPU
         source racing a writeback pins it and cancels the eventual L1 eviction.
         """
         start = self._clock()
         elided = not out and self.reuse_evicted_pages and self._prefer_evicted_page(node)
+        if elided and batch:
+            # Keep the original registration order across a ready, no-copy hit.
+            self._flush_moves(batch, out=out, reason=reason)
         if out:
             if not self._room(1, reason) or not self._host.reserve(1):
                 self._blocked_once(2, "no_reclaimable_host_leaf")
@@ -491,7 +514,6 @@ class RadixKV:
             node.moving = "in"
             node.gpu = self._take()
             self._owner[node.gpu] = node
-        page = node.gpu
         self._changed(node)
         try:
             host_ms = 0.
@@ -500,30 +522,58 @@ class RadixKV:
                 node.host = self._host_pool.pop() if self._host_pool else self.transfers.host_page()
                 host_ms = (self._clock() - alloc_start) * 1000
                 self._refresh(node.parent)
-            copy_start = self._clock()
-            if elided:
-                # Take the same I/O pin and publish at poll(), even on a hit.
-                fence = Done()
-                submitted = copy_start
-            else:
-                fence = self.transfers.submit_history(page, node.host, to_host=out)
-                submitted = self._clock()
         except Exception:
-            # On a partial enqueue, ownership cannot be rolled back before
-            # the last successfully submitted copy completes.
+            self._rollback_move(node, out)
+            if batch:
+                for pending, _, _ in batch:
+                    self._rollback_move(pending, out)
+                batch.clear()
+            raise
+        if elided:
+            # Take the same I/O pin and publish at poll(), even on a hit.
+            self._watch_move(node, out, reason, start, host_ms, Done(), self._clock(), 0., elided=True)
+        elif batch is None:
+            self._flush_moves([(node, start, host_ms)], out=out, reason=reason)
+        else:
+            batch.append((node, start, host_ms))
+            if len(batch) == self.history_batch_pages:
+                self._flush_moves(batch, out=out, reason=reason)
+        return True
+
+    def _flush_moves(self, batch, *, out, reason):
+        """Submit the pages reserved so far without waiting for more work."""
+        size = len(batch)
+        try:
+            copy_start = self._clock()
+            if size == 1:
+                node = batch[0][0]
+                fence = self.transfers.submit_history(node.gpu, node.host, to_host=out)
+            else:
+                pages = tuple(node.gpu for node, _, _ in batch)
+                hosts = tuple(node.host for node, _, _ in batch)
+                fence = self.transfers.submit_history_batch(pages, hosts, to_host=out)
+        except Exception:
+            # Partial inline launches may still be writing to the first pages.
+            # Drain before rolling back any of the reservations in this batch.
             if self.transfers.stream is not None:
                 self.transfers.stream.synchronize()
-            node.moving = ""
-            if out:
-                node.host = None
-                self._outgoing.remove(node)
-                self._host.release(1)
-            else:
-                self._owner[page] = None
-                self._free.append(page)
-                node.gpu = 0
-            self._changed(node)
+            for node, _, _ in batch:
+                self._rollback_move(node, out)
+            batch.clear()
             raise
+        submitted = self._clock()
+        self._totals["history_copy_tasks"] += 1
+        self._totals["history_copy_pages"] += size
+        # Attribute host submission cost once across the individual page logs.
+        per_page_ms = 1000 * (submitted - copy_start) / size
+        for index, (node, start, host_ms) in enumerate(batch):
+            self._watch_move(node, out, reason, start, host_ms, fence, submitted, per_page_ms,
+                             task=self._totals["history_copy_tasks"], size=size, index=index)
+        batch.clear()
+
+    def _watch_move(self, node, out, reason, start, host_ms, fence, submitted, submit_ms, *,
+                    task=0, size=1, index=0, elided=False):
+        page = node.gpu
 
         def finish():
             observed = self._clock()
@@ -538,19 +588,23 @@ class RadixKV:
             self._totals["writeback_bytes" if out else "promotion_bytes"] += transferred
             if elided:
                 self._totals["promotion_elided_bytes"] += self.page_bytes
+            details = fence.durations() if isinstance(fence, SubmittedCopy) else {}
+            if size > 1:
+                details.update(history_batch_id=task, history_batch_size=size, history_batch_index=index)
+                if "worker_submit_ms" in details:
+                    details["worker_submit_ms"] /= size
             self._log("cache_move", direction="L1->L2" if out else "L2->L1",
                       key=node.key, page=page, bytes=transferred, reason=reason,
                       logical_bytes=self.page_bytes, copy_elided=elided,
-                      host_alloc_ms=host_ms, copy_submit_ms=(submitted - copy_start) * 1000,
+                      host_alloc_ms=host_ms, copy_submit_ms=submit_ms,
                       # Includes controller scheduling and polling, not just DMA.
                       submit_to_observed_ms=(observed - submitted) * 1000,
-                      **(fence.durations() if isinstance(fence, SubmittedCopy) else {}),
+                      **details,
                       elapsed_ms=(self._clock() - start) * 1000)
             if out and node in self._leaves[1]:
                 self._evict(node, 1, reason)
 
         self._watch(fence, [page], finish)
-        return True
 
     def _blocked_once(self, level, reason):
         if self._blocked.get(level) != reason:
@@ -561,6 +615,7 @@ class RadixKV:
         """Return true only if the requested TOTAL free pages are usable now."""
         if pages > self.total:
             return False
+        batch = [] if self.history_batch_pages > 1 else None
         while self.num_free + self.evicting < pages:
             leaves = self._leaves[1]
             if not leaves:
@@ -570,7 +625,7 @@ class RadixKV:
             node = self._victim(backed or leaves)
             if backed or not self.history or not self.cpu.capacity:
                 self._evict(node, 1, reason)
-            elif not self._move(node, out=True, reason=reason):
+            elif not self._move(node, out=True, reason=reason, batch=batch):
                 if reason != "capacity" or self._outgoing:
                     break
                 # L2 can be completely pinned by snapshots that themselves
@@ -580,13 +635,20 @@ class RadixKV:
                 self._totals["host_saturated"] += 1
                 self._evict(node, 1, "host_saturated")
             self._blocked.pop(1, None)
+        if batch:
+            self._flush_moves(batch, out=True, reason=reason)
         return self.num_free >= pages
 
     def _complete_io(self):
         completed = 0
         waiting, self._jobs = self._jobs, []
+        last, ready = None, False
         for fence, pages, callback in waiting:
-            if not fence.query():
+            # Consecutive pages in one task observe the same completion state.
+            if fence is not last:
+                ready = fence.query()
+                last = fence
+            if not ready:
                 self._jobs.append((fence, pages, callback))
                 continue
             for page in pages:
@@ -640,22 +702,25 @@ class RadixKV:
 
     def _prefix(self, req, count, reason, reserved=0):
         node = self._root
+        batch = [] if self.history_batch_pages > 1 else None
         for tokens in self._pieces(req, 0, count):
             node = node.children.get(tokens)
             if node is None:
-                return
+                break
             if node.gpu and node.moving != "in":
                 yield node, 1
                 continue
             if reason == "restore" or node.host is None:
-                return
+                break
             if not node.gpu:
                 # Crossing the high watermark would immediately start eviction.
                 # Outstanding promotions already hold physical destination pages.
                 if (self._drain[1] or self.total - self.num_free + reserved + 1 >= self.gpu.start):
-                    return
-                self._move(node, out=False, reason=reason)
+                    break
+                self._move(node, out=False, reason=reason, batch=batch)
             yield node, 2
+        if batch:
+            self._flush_moves(batch, out=False, reason=reason)
 
     def acquire(self, req, session="", now=None, limit=None, *, provisional=False, arrived_at=None):
         """Lock a continuous immutable prefix. None means poll and retry.
@@ -686,13 +751,17 @@ class RadixKV:
                                            lease.keys.copy())
             now = self._clock() if now is None else now
             self._observe(req, session, now if arrived_at is None else arrived_at, lease.keys)
-            for node, level in self._prefix(req, count, "demand"):
-                lease.waiting.append(node.gpu)
-                lease.levels.append(level)
-                node.used = now
-                if session:
-                    node.sessions.add(session)
-                self._pin(req, node.gpu, "hit")
+            try:
+                for node, level in self._prefix(req, count, "demand"):
+                    lease.waiting.append(node.gpu)
+                    lease.levels.append(level)
+                    node.used = now
+                    if session:
+                        node.sessions.add(session)
+                    self._pin(req, node.gpu, "hit")
+            except Exception:
+                self.abort_lookup(req)
+                raise
         if any(self._owner[p].moving == "in" for p in lease.waiting):
             return None
         req.block_ids.extend(lease.waiting)
@@ -880,6 +949,7 @@ class RadixKV:
             "kv_refs": sum(self.ref_cnt), "kv_io": sum(self._io),
             **{f"kv_{k}": self._totals[k] for k in (
                 "l1_hits", "l2_hits", "l1_evictions", "l2_evictions", "writeback_bytes",
-                "promotion_bytes", "promotion_elided_bytes", "host_saturated"
+                "promotion_bytes", "promotion_elided_bytes", "host_saturated",
+                "history_copy_tasks", "history_copy_pages"
             )},
         }

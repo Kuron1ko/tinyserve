@@ -16,7 +16,7 @@ class BatchComposition:
             for kind in ("pure_prefill", "pure_decode", "mixed")
         }
 
-    def record(self, batch, graph_replayed):
+    def record(self, batch, graph_replayed, *, decode_only=False):
         if not batch:
             return
         prefill_rows = prefill_tokens = recompute_tokens = decode_rows = 0
@@ -24,7 +24,7 @@ class BatchComposition:
             # Use the immutable scheduling start. Upstream may already have
             # advanced req.num_computed_tokens before calling the model.
             prompt = max(0, min(row.num_new, row.req.prompt_len - row.num_computed))
-            if not prompt and row.num_new == 1 and row.num_computed + 1 == row.req.num_tokens:
+            if decode_only or (not prompt and row.num_new == 1 and row.num_computed + 1 == row.req.num_tokens):
                 decode_rows += 1
             else:
                 prefill_rows += 1

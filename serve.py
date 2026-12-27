@@ -1008,6 +1008,17 @@ def load_model(name: str, dtype, max_position: int):
                         params[name_].copy_(fh.get_tensor(key))
     return model.eval()
 
+def resolve_future_ids(ids, sources, previous):
+    """Resolve -(row+1) on the graph's stream. Real IDs and padding stay intact."""
+    if all(src == -i-1 for i, src in enumerate(sources)):
+        ids.copy_(previous[:len(sources)])
+    else:
+        # Newly admitted rows have nonnegative IDs. Give them a safe gather
+        # index even though where() will keep their existing value.
+        rows = (-ids - 1).clamp_min_(0)
+        ids.copy_(torch.where(ids < 0, previous.gather(0, rows), ids))
+
+
 ### SAMPLER ###
 def sample(logits, params: SamplingParams):
     """One batched call for mixed sampling settings.
@@ -1239,7 +1250,8 @@ class ModelRunner:
         
         return num_blocks
 
-    def _prepare(self, batch: list[ScheduledRequest], pad_to: int = 0, for_graph: bool = False):
+    def _prepare(self, batch: list[ScheduledRequest], pad_to: int = 0, for_graph: bool = False,
+                 overlap_ids=None):
         """
         
         Pack this step into the persistent buffers the model / graphs read.
@@ -1293,7 +1305,12 @@ class ModelRunner:
             blocks = np.asarray(s.req.block_ids)          # what are these requests block_ids
 
             # pack together each batch into a single stream
-            ids.extend(s.req.token_ids[start:start + n])  # packed input ids
+            if overlap_ids is None:
+                ids.extend(s.req.token_ids[start:start + n])
+            else:
+                # The preceding token may still be on the device. Never read
+                # the mutable host token list for a pipelined row.
+                ids.append(overlap_ids[i])
             # position embeds restart from 0 for every sample
             pos.extend(p.tolist())                        # RoPE / causal positions
 
@@ -1303,7 +1320,7 @@ class ModelRunner:
             qsl.append(qsl[-1] + n)                       # request i owns q[qsl[i]:qsl[i+1]]
             seq_lens.append(start + n)                    # kv_len after this step's write
             bt[i, : len(blocks)] = blocks                 # page-table row
-            if s.completes_prompt:
+            if overlap_ids is not None or s.completes_prompt:
                 logit_rows.append(qsl[-1] - 1)
 
         # Dummy decode reqeuests so T and B match the captured graph, 
@@ -1409,8 +1426,9 @@ class ModelRunner:
         print(f"[tinyserve] captured {len(self.graphs)} decode CUDA graphs in {time.time() - t:.1f}s")
 
     @torch.inference_mode()
-    def run(self, batch: list[ScheduledRequest]) -> tuple[list[int], torch.Tensor | None]:
-        """Write KV for the whole batch. Return samples and logits in completing-request order."""
+    def run(self, batch: list[ScheduledRequest], *, overlap_ids=None, previous_tokens=None
+            ) -> tuple[list[int] | torch.Tensor, torch.Tensor | None]:
+        """Return samples and logits. Greedy overlap keeps samples on the decode stream."""
         global ATTN_META
 
         # Graphs are decode-only. q_len is always 1 and T == bucket size.
@@ -1420,11 +1438,24 @@ class ModelRunner:
         if self.graphs and all(s.num_new == 1 and s.num_computed >= s.req.prompt_len for s in batch):
             size = min((n for n in self.graphs if n >= len(batch)), default=None)
 
+        if overlap_ids is not None:
+            if (size is None or len(overlap_ids) != len(batch)
+                    or any(s.req.params.temperature != 0 for s in batch)):
+                raise ValueError("Overlap requires one input per greedy decode graph row")
+            if min(overlap_ids) < -(0 if previous_tokens is None else len(previous_tokens)):
+                raise ValueError("Future token refers to a missing predecessor row")
+
         # if we are decode only we can use cuda graph
         if size is not None:
             # Pad to the captured shape. Real rows first, dummy decode rows
             # after. Dummies write slot 0 (null page) and are not in rows.
-            T, ATTN_META, rows = self._prepare(batch, pad_to=size, for_graph=True)
+            if overlap_ids is None:
+                T, ATTN_META, rows = self._prepare(batch, pad_to=size, for_graph=True)
+            else:
+                T, ATTN_META, rows = self._prepare(batch, pad_to=size, for_graph=True,
+                                                   overlap_ids=overlap_ids)
+                if previous_tokens is not None:
+                    resolve_future_ids(self._decode_rows[0, :len(batch)], overlap_ids, previous_tokens)
             graph, out = self.graphs[size]
             graph.replay()                 # one launch, no allocs, same addresses
             self.decode_graph_replays += 1
@@ -1434,7 +1465,8 @@ class ModelRunner:
             hidden = self.model(self.input_ids[:T], self.positions[:T])
 
         if self.batch_composition is not None:
-            self.batch_composition.record(batch, graph_replayed=size is not None)
+            self.batch_composition.record(batch, graph_replayed=size is not None,
+                                          decode_only=overlap_ids is not None)
         if not rows:
             return [], None
         sampling_batch = batch if len(rows) == len(batch) else [s for s in batch if s.completes_prompt]
@@ -1442,6 +1474,8 @@ class ModelRunner:
         # slice avoids constructing and transferring an index tensor per step.
         selected = hidden[:len(rows)] if rows == list(range(len(rows))) else hidden[rows]
         logits = self.model.logits(selected)
+        if overlap_ids is not None:
+            return logits.argmax(-1), logits
         return sample(logits, [s.req.params for s in sampling_batch]), logits
 
 ### ENGINE

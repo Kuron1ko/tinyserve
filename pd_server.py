@@ -44,8 +44,11 @@ def create_app(cfg, trace_path=None, runtime_factory=PDRuntime):
     @app.get("/metrics")
     async def metrics():
         r = holder["runtime"]
+        active = getattr(r, "config", cfg)
         return {"workers": r.metrics, "inflight_requests": len(r.streams), "transport": cfg.transport,
-                "variant": getattr(getattr(r, "config", cfg), "variant", "V1"),
+                "variant": getattr(active, "variant", "V1"),
+                "overlap_schedule": getattr(active, "overlap_schedule", 0),
+                "history_batch_pages": getattr(active, "history_batch_pages", 1),
                 "directory": r.directory.stats() if getattr(r, "directory", None) else None}
 
     if getattr(cfg, "experiment_reset", 0) and cfg.variant != "V1":
@@ -188,7 +191,12 @@ def build_parser(description=__doc__):
                         help="Prefill scheduling mode; cost-based FIFO modes require --prefill-cost-model")
     parser.add_argument("--decode-execution", choices=("eager", "graph"), default=defaults.decode_execution,
                         help="D-only model forward execution; P always runs eager")
-    excluded = {"model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution"}
+    parser.add_argument("--overlap-schedule", type=int, choices=(0, 1), default=defaults.overlap_schedule,
+                        help="Overlap V2 D scheduling with CUDA graph execution (incompatible with --profile-dir)")
+    parser.add_argument("--history-batch-pages", type=int, metavar="N", default=defaults.history_batch_pages,
+                        help="Maximum V2 D history pages per transfer task (default 1 disables batching)")
+    excluded = {"model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
+                "overlap_schedule", "history_batch_pages"}
     for field in fields(PDConfig):
         if field.name not in excluded:
             value = getattr(defaults, field.name)

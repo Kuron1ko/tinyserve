@@ -19,6 +19,10 @@ def publish(p, *, reason="demand", size=16):
 
 
 class PollingTests(unittest.TestCase):
+    def test_overlapped_submissions_have_no_unique_poll_target(self):
+        with self.assertRaisesRegex(ValueError, "overlap scheduling"):
+            timeline([dict(kind="decode_batch", batch_id=1)])
+
     def test_submission_order_not_callback_order(self):
         # The prefetch is pinned before its publication. A zero-byte demand
         # has the same lifetime as a physical copy but no submission.

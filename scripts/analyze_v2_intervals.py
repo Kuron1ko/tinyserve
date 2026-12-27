@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import nullcontext
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -31,7 +32,8 @@ NOTES = {
     "tail": "Largest ceil(1% of gaps), sorted separately by client or D ITL. Pooled by interval.",
     "client_delta": "Client ITL minus D ITL, signed change in delivery delay, not one-way latency.",
     "phases": "Previous D token -> decode_batch -> runner_start -> runner_end -> D token. "
-              "Runner is executor wall time. Post includes CUDA completion, polling and earlier batch rows.",
+              "Clip each phase to the token gap. Post includes CUDA completion, polling and earlier rows.",
+    "runner_cpu": "Thread CPU time for the full runner span only. A partially hidden span has no CPU split.",
     "unattributed": "Incomplete batch timing leaves all four phases null. ITL still counts.",
     "overlap": "All D requests. Excludes zero-byte promotions. Movement spans through completion "
                "observation and can intersect multiple phases or requests. Ref burst >100 cache_ref. "
@@ -102,14 +104,23 @@ class Activity:
         return dict(Counter(clients.get(rid, {}).get("client_id", rid) for rid in self.owners[lo:hi]))
 
 
+@dataclass
+class _Batch:
+    number: int
+    submit: float
+    size: int
+    timing: tuple | None = None
+
+
 def analyze(events, clients, seed=0):
-    """Join by request ID and token index. Only D has a single in-flight batch."""
+    """Join steps to submissions by batch ID, then to tokens in per-request step order."""
     activity = Activity()
     times = {rid: [] for rid in clients}
     pauses, repeats = Counter(), Counter()
     rows = []
     previous, batch_id = -math.inf, 0
-    pending, steps, timing = set(), set(), None
+    numbered = None
+    pending, ready = defaultdict(dict), defaultdict(deque)
     for e in events:
         if e["kind"] == "reset":
             raise ValueError("Expected a single replay")
@@ -121,21 +132,36 @@ def analyze(events, clients, seed=0):
         previous = t
         activity.observe(e)
         if kind == "decode_batch":
-            pending, steps, timing = set(e["rids"]), set(), None
-            if len(pending) != e["batch"] or len(pending) != len(e["rids"]) or not pending <= times.keys():
+            members = set(e["rids"])
+            if len(members) != e["batch"] or len(members) != len(e["rids"]) or not members <= times.keys():
                 raise ValueError("Invalid D batch membership")
-            batch_id += 1
-            submit, size = t, e["batch"]
-        elif kind == "decode_step" and rid in pending:
-            if rid in steps or e.get("tokens", 1) != 1:
+            if numbered is None:
+                numbered = "batch_id" in e
+            number = e.get("batch_id", batch_id + 1)
+            if (numbered != ("batch_id" in e) or type(number) is not int or number <= batch_id):
+                raise ValueError("Expected consistently numbered, increasing D batch IDs")
+            if not numbered:  # Legacy logs have only one batch in flight.
+                pending.clear()
+                ready.clear()
+            batch_id = number
+            batch = _Batch(number, t, e["batch"])
+            for member in members:
+                pending[member][number] = batch
+        elif kind == "decode_step":
+            if bool(numbered) != ("batch_id" in e):
+                raise ValueError("Missing or unexpected D step batch_id")
+            batch = pending[rid].pop(e.get("batch_id", batch_id), None)
+            if batch is None and not numbered and not ready[rid]:
+                continue
+            if batch is None or e.get("tokens", 1) != 1:
                 raise ValueError("Expected one decode step per row")
-            steps.add(rid)
             # poll_decode attaches timing to the first surviving row only.
             if e.get("runner_start") is not None and e.get("runner_end") is not None:
                 start, end = e["runner_start"], e["runner_end"]
-                if not submit <= start <= end <= t or (timing and timing[:2] != (start, end)):
+                if not batch.submit <= start <= end <= t or (batch.timing and batch.timing[:2] != (start, end)):
                     raise ValueError("Invalid shared runner timestamps")
-                timing = (start, end, e.get("runner_cpu_ms"))
+                batch.timing = (start, end, e.get("runner_cpu_ms"))
+            ready[rid].append(batch)
         elif kind == "stall" and e["stall_event"] == "pause":
             pauses[rid] += 1
             repeats[rid] += int(e["no_progress"])
@@ -151,21 +177,30 @@ def analyze(events, clients, seed=0):
             gap, server = (ts[i] - ts[i-1]) * 1000, (t - a) * 1000
             if not math.isfinite(gap) or gap < 0:
                 raise ValueError("Invalid client ITL")
-            reason = ("missing_batch" if rid not in pending else "missing_step" if rid not in steps
-                      else "missing_timing" if timing is None else None)
+            batch = ready[rid].popleft() if ready[rid] else None
+            if batch is None:
+                reason = "missing_step" if pending[rid] else "missing_batch"
+                if len(pending[rid]) == 1:
+                    batch = pending[rid].popitem()[1]
+            else:
+                reason = "missing_timing" if batch.timing is None else None
             row = dict(seed=seed, client_id=client["client_id"], token_index=i, first_to_second=i == 1,
                        preemptions=pauses.pop(rid, 0), no_progress=repeats.pop(rid, 0),
-                       batch_id=batch_id if rid in pending else None, batch_size=size if rid in pending else None,
+                       batch_id=batch.number if batch else None, batch_size=batch.size if batch else None,
                        client_ms=gap, d_ms=server, client_delta_ms=gap-server, unattributed=reason,
                        runner_cpu_ms=None, d_start_s=a, d_end_s=t)
             points = None
             if not reason:
-                start, end, row["runner_cpu_ms"] = timing
-                if submit < a:
+                start, end, cpu = batch.timing
+                if not numbered and batch.submit < a:
                     raise ValueError("D submission precedes the previous token")
-                points = (a, submit, start, end, t)
+                # Work completed before the preceding token cannot delay this gap.
+                points = (a, max(a, batch.submit), max(a, start), max(a, end), t)
+                if start >= a:
+                    row["runner_cpu_ms"] = cpu
+                elif end <= a and cpu is not None:
+                    row["runner_cpu_ms"] = 0
             rows.append((row, points))
-            pending.discard(rid)
 
     if any(not ts or len(ts) != len(clients[rid]["token_times_s"]) for rid, ts in times.items()):
         raise ValueError("Incomplete D token history")
@@ -198,7 +233,7 @@ def component_table(rows):
             if counts.get("cache_ref", 0) > BURST:
                 by_phase[name]["ref_burst"] += 1
     overlap["ref_burst"] = sum(r["overlap"].get("cache_ref", 0) > BURST for r in rows)
-    return dict(gaps=len(rows), batches=len({(r["seed"], r["batch_id"]) for r in rows if r["batch_id"]}),
+    return dict(gaps=len(rows), batches=len({(r["seed"], r["batch_id"]) for r in rows if r["batch_id"] is not None}),
                 first_to_second=sum(r["first_to_second"] for r in rows),
                 preempted=sum(r["preemptions"] > 0 for r in rows),
                 no_progress=sum(r["no_progress"] > 0 for r in rows),

@@ -66,6 +66,8 @@ class PDConfig:
     retain_warm_pages: int = 0  # Reuse idle history buffers inside the shared host budget
     reuse_evicted_pages: int = 0  # D-only validated reuse of an untouched physical slot
     reuse_staging_refusal: int = 0
+    overlap_schedule: int = 0  # V2 D controller overlaps scheduling with graph execution
+    history_batch_pages: int = 1  # Maximum D history pages per transfer task
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -74,6 +76,10 @@ class PDConfig:
             raise ValueError("cache_event_batch must be a positive integer")
         if self.variant == "V1" and self.cache_event_batch != 1:
             raise ValueError("Cache event batching requires V2")
+        if type(self.history_batch_pages) is not int or self.history_batch_pages < 1:
+            raise ValueError("history_batch_pages must be a positive integer")
+        if self.variant == "V1" and self.history_batch_pages != 1:
+            raise ValueError("history_batch_pages > 1 requires V2")
         if (type(self.prefetch_guard) is not int or self.prefetch_guard not in (0, 1)
                 or (self.variant == "V1" and self.prefetch_guard)):
             raise ValueError("prefetch_guard must be 0 or 1 and requires V2")
@@ -87,7 +93,7 @@ class PDConfig:
             raise ValueError("recovery_slots must be a nonnegative integer")
         if type(self.history_warmup_pages) is not int or not 0 <= self.history_warmup_pages <= self.cpu_pages:
             raise ValueError("history_warmup_pages must fit the CPU page budget")
-        for name in ("async_history", "retain_warm_pages", "reuse_evicted_pages"):
+        for name in ("async_history", "retain_warm_pages", "reuse_evicted_pages", "overlap_schedule"):
             flag = getattr(self, name)
             if type(flag) is not int or flag not in (0, 1) or flag and self.variant == "V1":
                 raise ValueError(f"{name} must be 0 or 1 and requires V2")
@@ -102,6 +108,11 @@ class PDConfig:
             raise ValueError("Invalid V2 policy parameters")
         if self.decode_execution not in ("eager", "graph"):
             raise ValueError("decode_execution must be eager or graph")
+        if self.overlap_schedule:
+            if self.decode_execution != "graph" or self.attention_backend == "torch":
+                raise ValueError("overlap_schedule requires graph decode and graph-compatible attention")
+            if self.profile_dir:
+                raise ValueError("overlap_schedule is incompatible with the forward profiler (--profile-dir)")
         if self.decode_execution == "graph" and self.attention_backend == "torch":
             raise ValueError("Graph decode requires a graph-compatible attention backend")
         if self.kv_page_copy not in ("layer", "triton"):

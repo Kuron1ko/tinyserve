@@ -1,13 +1,23 @@
+import json
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
 
 from scripts.analyze_v2_overlap import (
-    chunk_returns, decode_window, holes, intersect, markers, no_decode_work, overlap, result_calls, result_wait,
+    chunk_returns, decode_window, holes, intersect, markers, no_decode_work, overlap, read_events, result_calls, result_wait,
     summarize, union,
 )
 
 
 class OverlapTest(unittest.TestCase):
+    def test_reject_overlap_scheduling_before_using_serial_nsight_phases(self):
+        with TemporaryDirectory() as folder:
+            event = dict(kind="decode_batch", role="D", batch_id=1)
+            (Path(folder)/"events.jsonl").write_text(json.dumps(event), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "overlap scheduling"):
+                read_events(Path(folder))
+
     def test_union_excludes_double_count_and_clips_window(self):
         activity = union([(0, 3), (1, 2), (3, 4), (7, 12)])
         self.assertEqual(activity, [(0, 4), (7, 12)])

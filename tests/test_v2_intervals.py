@@ -30,6 +30,48 @@ def step(t, start, end):
 
 
 class IntervalTests(unittest.TestCase):
+    def test_overlap_clips_shared_runner_per_request(self):
+        trace = [token(0, 0), token(0, 0, "b"), dict(batch(1, "ab"), batch_id=1),
+                 dict(batch(3, "ab"), batch_id=2), dict(step(8, 2, 4), batch_id=1),
+                 token(9, 1), event("decode_step", 10, "b", batch_id=1),
+                 event("cache_ref", 11), token(12, 1, "b"),
+                 dict(step(13, 5, 11), batch_id=2), token(14, 2),
+                 event("decode_step", 15, "b", batch_id=2), token(17, 2, "b")]
+        clients = {"a": client([0, 9, 14]), "b": client([0, 12, 17], "b")}
+        rows = analyze(trace, clients)
+        self.assertEqual([r["batch_id"] for r in rows], [1, 1, 2, 2])
+        self.assertEqual([[r[k+"_ms"] for k in PHASES] for r in rows],
+                         [[1000, 1000, 2000, 5000], [1000, 1000, 2000, 8000],
+                          [0, 0, 2000, 3000], [0, 0, 0, 5000]])
+        self.assertEqual([r["runner_cpu_ms"] for r in rows], [800, 800, None, 0])
+        self.assertEqual(rows[2]["phase_overlap"], {"runner": {"cache_ref": 1}})
+        self.assertEqual(rows[3]["phase_overlap"], {})
+        for row in rows:
+            self.assertEqual(sum(row[k+"_ms"] for k in PHASES), row["d_ms"])
+
+    def test_tagged_steps_queue_per_request_even_if_tokens_are_delayed(self):
+        trace = [token(0, 0), dict(batch(1), batch_id=1), dict(batch(2), batch_id=2),
+                 dict(step(5, 3, 4), batch_id=1), dict(step(9, 7, 8), batch_id=2),
+                 token(10, 1), token(11, 2), dict(batch(12), batch_id=3),
+                 dict(batch(13), batch_id=4), dict(step(15, 13, 14), batch_id=3),
+                 token(16, 3), dict(step(20, 18, 19), batch_id=4), token(21, 4)]
+        rows = analyze(trace, {"a": client([0, 10, 11, 16, 21])})
+        self.assertEqual([r["batch_id"] for r in rows], [1, 2, 3, 4])
+        self.assertEqual([r["queue_ms"] for r in rows], [2000, 0, 1000, 2000])
+        self.assertEqual([r["runner_ms"] for r in rows], [1000, 0, 1000, 1000])
+
+    def test_tagged_batch_never_borrows_another_batch_timing(self):
+        trace = [token(0, 0), dict(batch(1), batch_id=1), dict(batch(2), batch_id=2),
+                 event("decode_step", 3, batch_id=1), token(4, 1),
+                 dict(step(7, 5, 6), batch_id=2), token(8, 2)]
+        rows = analyze(trace, {"a": client([0, 4, 8])})
+        self.assertEqual([r["unattributed"] for r in rows], ["missing_timing", None])
+        self.assertEqual([r["runner_ms"] for r in rows], [None, 1000])
+        for bad in (dict(batch(2), batch_id=1), batch(2), step(4, 2, 3),
+                    dict(step(4, 2, 3), batch_id=2), event("decode_step", 4, "b", batch_id=1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze([token(0, 0), dict(batch(1), batch_id=1), bad], {"a": client([0])})
+
     def test_shared_timing_and_signed_delivery_change(self):
         trace = [token(1, 0), token(2, 0, "b"), batch(4, "ab"),
                  token(6, 0, "c"), step(9, 5, 8), token(10, 1),

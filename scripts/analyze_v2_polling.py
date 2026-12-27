@@ -30,6 +30,8 @@ def timeline(events):
     for i, e in enumerate(events):
         kind = e["kind"]
         if kind == "decode_batch":
+            if "batch_id" in e:
+                raise ValueError("Polling sensitivity requires serial Decode. Disable overlap scheduling.")
             batch += 1
         if kind == "decode_step" and e.get("runner_end") is not None:
             if not batch or batch in steps:
