@@ -53,7 +53,7 @@ class PDConfig:
     cpu_low: float = 0.80
     prefetch_k: int = 2
     pressure_factor: float = 1.5
-    recovery_slots: int = 1
+    recovery_slots: int = 1  # 0 logs stalls but disables protection in C1/C/D controls
     cost_reference: int = 256
     cost_weight: float = 1.0
     recovery_wait_weight: float = 0.0
@@ -74,8 +74,10 @@ class PDConfig:
             raise ValueError("Require 0 <= low < high <= 1 for each cache")
         if min(self.gpu_pages_p, self.gpu_pages_d, self.cpu_pages, self.prefetch_k) < 0:
             raise ValueError("Invalid page limits or prefetch count")
+        if type(self.recovery_slots) is not int or self.recovery_slots < 0:
+            raise ValueError("recovery_slots must be a nonnegative integer")
         if not all(math.isfinite(v) and v > 0 for v in (
-                self.recovery_slots, self.cost_reference, self.decision_budget_ms, self.revisit_epsilon,
+                self.cost_reference, self.decision_budget_ms, self.revisit_epsilon,
                 self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (
                     self.cost_weight, self.recovery_wait_weight)):
             raise ValueError("Invalid V2 policy parameters")

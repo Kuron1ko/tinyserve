@@ -15,6 +15,15 @@ def snapshot(rows, *, backs=(), busy=(), external=()):
 
 
 class TestStallTracker(unittest.TestCase):
+    def test_disable_only_protection_in_a_cost_policy_control(self):
+        from pd.config import PDConfig
+        settings = dict(model="test", variant="C", recovery_wait_weight=1.)
+        self.assertEqual(PDConfig(**settings).recovery_slots, 1)
+        self.assertEqual(PDConfig(**settings, recovery_slots=0).recovery_wait_weight, 1.)
+        for bad in (-1, False, 0.5):
+            with self.assertRaisesRegex(ValueError, "recovery_slots"):
+                PDConfig(**settings, recovery_slots=bad)
+
     def test_repeated_retraction_does_not_restart_clock(self):
         tracker = StallTracker()
         events = [tracker.pause("a", 1), tracker.resume("a", 4), tracker.pause("a", 5)]
@@ -77,6 +86,34 @@ class TestStallTracker(unittest.TestCase):
 
 
 class TestPreemption(unittest.TestCase):
+    def test_restored_request_survives_retraction_until_first_new_token(self):
+        # The restored request occupies 2 pages (510 KV tokens). A survivor
+        # just reached 2048 KV tokens and needs page 11 before its next step.
+        for slots, wait, protected in ((0, 5.2, False), (1, 5.0, False), (1, 5.2, True)):
+            with self.subTest(slots=slots, wait=wait):
+                tracker = StallTracker(slots=slots)
+                tracker.pause("restored", 0)
+                tracker.priority("restored", wait - .02)
+                tracker.resume("restored", wait - .01)
+                active = tracker.protected(wait)
+                self.assertEqual("restored" in active, protected)
+                rows = [Active("restored", 11, 500, [1, 2], protected="restored" in active),
+                        Active("runner", 257, 1792, list(range(3, 11)), need=1)]
+                state = snapshot(rows)
+                self.assertEqual(len(state), 10)
+                for joint in (False, True):
+                    plan = choose_victims(rows, state, 1, joint=joint)
+                    self.assertEqual(plan.victims, ("runner" if protected else "restored",))
+                    self.assertEqual(plan.residual, 0)
+                if protected:
+                    event = tracker.progress("restored", wait + .1)
+                    self.assertTrue(event["was_protected"])
+                    self.assertFalse(tracker.protected(wait + .1))
+                else:
+                    event = tracker.pause("restored", wait)
+                    self.assertTrue(event["no_progress"])
+                    self.assertEqual(event["stall_since"], 0)
+
     def test_release_wait_keeps_near_completion_request_running(self):
         rows = [Active("soon", 100, 3, [0], remaining=2),
                 Active("later", 100, 5, [1, 2], remaining=70),
