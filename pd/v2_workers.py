@@ -219,6 +219,10 @@ class V2Decode(CacheWorker, DecodeWorker):
             return
         req = Request(rid, m["ids"], SamplingParams(**m["params"]))
         headroom = min(self.cfg.headroom_tokens, self.cfg.max_model_len - req.prompt_len)
+        if self.cfg.cap_headroom:
+            # P produces token 1. The last sampled token is never fed back
+            # into the model, so at most max_tokens - 1 need decode KV.
+            headroom = min(headroom, max(0, req.params.max_tokens - 1))
         self.jobs[rid] = dict(req=req, deadline=m["deadline"], session=m["session"],
             cached_tokens=m["cached_tokens"], committed=False, pending_imports=0, retiring=False,
             occupancy=0, cpu_pages=0, staging=[], pending_copy=None, headroom=headroom,

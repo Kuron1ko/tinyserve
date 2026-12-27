@@ -69,6 +69,7 @@ class PDConfig:
     overlap_schedule: int = 0  # V2 D controller overlaps scheduling with graph execution
     history_batch_pages: int = 1  # Maximum D history pages per transfer task
     input_staging: str = "legacy"  # Controls input assembly only, independent of PD scheduling
+    cap_headroom: int = 0  # 1 limits reservation to the declared output's KV requirements
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
@@ -107,6 +108,9 @@ class PDConfig:
                 self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (
                     self.cost_weight, self.recovery_wait_weight)):
             raise ValueError("Invalid V2 policy parameters")
+        if (type(self.cap_headroom) is not int or self.cap_headroom not in (0, 1)
+                or (self.variant == "V1" and self.cap_headroom)):
+            raise ValueError("cap_headroom must be 0 or 1 and requires V2 when enabled")
         if self.input_staging not in ("legacy", "prefill", "decode", "both"):
             raise ValueError("input_staging must be legacy, prefill, decode or both")
         if self.input_staging != "legacy" and self.variant == "V1":

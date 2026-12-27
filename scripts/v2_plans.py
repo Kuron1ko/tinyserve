@@ -106,7 +106,19 @@ def optimization_plans(expansion, limited):
         plan["settings"]["input_staging"] = "prefill"
         return plan
 
+    def capped(port, seeds):
+        order = ["A", "B0", "B", "C", "D"]
+        plan = staged(port, seeds, " ".join(order))
+        plan["suites"] = [
+            dict(name=f"cap{seed}{'on' if flag else 'off'}", rate=30, seeds=[seed],
+                 variants=order[seed:] + order[:seed], settings=dict(cap_headroom=flag))
+            for seed in seeds for flag in (seed % 2, 1 - seed % 2)
+        ]
+        return plan
+
     return {
+        "cap01": capped(19901, [0, 1, 2]),
+        "cap23": capped(19923, [3, 4]),
         "stageChain01": staged(19701, [0, 1, 2], "A B0 B C D"),
         "stageChain23": staged(19723, [3, 4], "C D A B0 B"),
         "stageReturn23": dict(staged(19823, SEEDS, "C D"),
