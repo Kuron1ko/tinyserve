@@ -1,4 +1,6 @@
 """Gather or scatter one KV transfer across all model layers in one CUDA launch."""
+import warnings
+
 import torch
 import triton
 import triton.language as tl
@@ -30,7 +32,9 @@ def _copy_pages(LAYERS, IDS, WIRE, n, page0, page1, INLINE: tl.constexpr,
 class LayerPageCopier:
     """The layer allocations stay alive for the lifetime of the pointer table."""
 
-    def __init__(self, caches):
+    def __init__(self, caches, *, cache_launcher=False):
+        if type(cache_launcher) is not bool:
+            raise ValueError("cache_launcher must be a boolean")
         self.caches = tuple(caches)
         first = self.caches[0]
         if first.ndim != 5 or first.shape[0] != 2 or not first.is_cuda:
@@ -42,6 +46,15 @@ class LayerPageCopier:
         self.page_shape = tuple(first.shape[2:])
         self.width = first[0, 0].numel()
         self.ptrs = torch.tensor([t.data_ptr() for t in self.caches], device=first.device, dtype=torch.int64)
+        # CompiledKernel's calling convention changed after Triton 3.2.0.
+        self.cache_launcher = (cache_launcher and getattr(triton, "__version__", None) == "3.2.0"
+                               and torch.version.cuda is not None and torch.version.hip is None
+                               and isinstance(_copy_pages, triton.runtime.JITFunction))
+        if cache_launcher and not self.cache_launcher:
+            warnings.warn("Cached page launches require Triton 3.2.0 on CUDA. Using normal JIT dispatch.",
+                          RuntimeWarning, stacklevel=2)
+        self._launchers = {}
+        self.launcher_hits = 0
 
     def _copy(self, page_ids, wire, gather):
         n = len(page_ids)
@@ -56,8 +69,8 @@ class LayerPageCopier:
         inline = n <= 2
         ids = self.ptrs if inline else torch.tensor(page_ids, device=self.ptrs.device, dtype=torch.int32)
         grid = (triton.cdiv(self.width, 1024), len(self.caches) * 2 * n)
-        _copy_pages[grid](self.ptrs, ids, wire, n, page_ids[0], page_ids[-1], inline,
-                          self.pool, self.width, gather, 1024)
+        return _copy_pages[grid](self.ptrs, ids, wire, n, page_ids[0], page_ids[-1], inline,
+                                 self.pool, self.width, gather, 1024)
 
     def copy_page(self, page, buffer, *, gather):
         """Single page in [layer, K/V, tokens, heads, dim] transfer layout."""
@@ -65,7 +78,26 @@ class LayerPageCopier:
                 not buffer.is_contiguous() or buffer.device != self.ptrs.device or
                 buffer.dtype != self.caches[0].dtype):
             raise ValueError("Invalid single-page buffer")
-        self._copy((page,), buffer, gather)
+        # Match the warm launch's pointer divisibility and scalar signature.
+        # An offset view can be contiguous without being 16-byte aligned.
+        if (not self.cache_launcher or buffer.data_ptr() % 16 or type(page) is not int
+                or type(gather) is not bool or self.pool >= 2**31 or _copy_pages.pre_run_hooks):
+            self._copy((page,), buffer, gather)
+            return
+        if not 0 <= page < self.pool:
+            raise IndexError("KV page outside physical pool")
+        if torch.cuda.current_device() != self.ptrs.device.index:
+            raise ValueError("Cached page launch requires the pool's CUDA device")
+        launch = self._launchers.get(gather)
+        if launch is None:
+            compiled = self._copy((page,), buffer, gather)
+            self._launchers[gather] = compiled[(triton.cdiv(self.width, 1024), len(self.caches) * 2, 1)]
+            return
+        # Triton 3.2 takes only the six non-constexpr arguments and resolves
+        # the current stream at each call. Neither scratch nor stream is bound.
+        # n is always 1, and both page arguments use do_not_specialize.
+        launch(self.ptrs, self.ptrs, buffer, 1, page, page)
+        self.launcher_hits += 1
 
     def pack(self, page_ids):
         wire = self.caches[0].new_empty((len(self.caches), 2, len(page_ids), *self.page_shape))

@@ -100,8 +100,23 @@ def matrix_resume_bytes(config):
     return value
 
 
+def matrix_page_copy(config):
+    """Keep a single launch path through prewarm, measurement and resume."""
+    suites = config.get("suites", ())
+    key = "kv_page_copy"
+    mode = config.get(key, "triton")
+    if (mode not in ("triton", "triton_cached") or key in config.get("settings", {})
+            or any(key in s or key in s.get("settings", {}) for s in suites)):
+        raise ValueError("Set kv_page_copy=triton or triton_cached at matrix top level")
+    if mode == "triton_cached" and any("V1" in s.get("variants", ()) for s in suites):
+        raise ValueError("triton_cached requires a V2 series")
+    return mode
+
+
 def check_launch_settings(config, effective):
     check_fused_kernels(config, effective)
+    if "kv_page_copy" in config and matrix_page_copy(config) != effective.get("kv_page_copy"):
+        raise ValueError("Server kv_page_copy differs from matrix. Restart with the selected mode.")
     # Earlier matrices may target an independently launched service.
     if "resume_kv_bytes" in config:
         expected = {"resume_kv_bytes": matrix_resume_bytes(config),
@@ -124,6 +139,7 @@ def check_fused_rope(config, effective):
 def jobs(config):
     matrix_fused_kernels(config)
     matrix_resume_bytes(config)
+    matrix_page_copy(config)
     seen = set()
     overlap = matrix_overlap(config)
     history_pages = matrix_history_pages(config)

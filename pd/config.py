@@ -145,8 +145,10 @@ class PDConfig:
                 raise ValueError("overlap_schedule is incompatible with the forward profiler (--profile-dir)")
         if self.decode_execution == "graph" and self.attention_backend == "torch":
             raise ValueError("Graph decode requires a graph-compatible attention backend")
-        if self.kv_page_copy not in ("layer", "triton"):
-            raise ValueError("kv_page_copy must be layer or triton")
+        if self.kv_page_copy not in ("layer", "triton", "triton_cached"):
+            raise ValueError("kv_page_copy must be layer, triton or triton_cached")
+        if self.variant == "V1" and self.kv_page_copy == "triton_cached":
+            raise ValueError("kv_page_copy=triton_cached requires V2")
         if self.prefill_policy not in PREFILL_POLICIES:
             raise ValueError(f"prefill_policy must be one of {PREFILL_POLICIES}")
         if self.prefill_policy in COST_POLICIES:

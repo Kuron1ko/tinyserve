@@ -14,7 +14,7 @@ if not __package__:
 
 from pd.config import FUSED_KERNELS
 from scripts.run_v2_matrix import (check_launch_settings, jobs, location, matrix_fused_kernels,
-                                   matrix_history_pages, matrix_overlap, matrix_resume_bytes,
+                                   matrix_history_pages, matrix_overlap, matrix_page_copy, matrix_resume_bytes,
                                    next_attempt, read, run)
 
 
@@ -35,6 +35,7 @@ def decode_mode(config):
         raise ValueError("Set decode_execution only at matrix top level, outside suites and reset settings")
     matrix_fused_kernels(config)
     matrix_resume_bytes(config)
+    matrix_page_copy(config)
     mode = config.get("decode_execution", "eager")
     if mode not in ("eager", "graph"):
         raise ValueError("decode_execution must be eager or graph")
@@ -83,7 +84,7 @@ def server(config, devices, variant, logdir):
     cmd = [sys.executable, "-u", entry, "--devices", "0,1", "--host", url.hostname, "--port", str(url.port),
            "--model", config["model"], "--variant", variant, "--transport", "nccl",
            "--attention-backend", config.get("attention_backend", "triton"),
-           "--kv-page-copy", "triton", "--decode-execution", mode,
+           "--kv-page-copy", matrix_page_copy(config), "--decode-execution", mode,
            "--prefill-chunk-tokens", "512", "--max-batched-tokens", "1024",
            "--max-num-seqs", "16", "--max-model-len", "16384", "--reserve-timing", "admission",
            "--trace", str(trace)]

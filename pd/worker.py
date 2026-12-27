@@ -39,6 +39,33 @@ def make_engine(cfg, role):
                          enable_prefix_caching=role == "P", use_cuda_graphs=role == "D" and cfg.decode_execution == "graph"))
 
 
+def make_page_copier(cfg, rank, caches):
+    if cfg.kv_page_copy == "layer":
+        return None
+    from .page_copy import LayerPageCopier
+    cached = cfg.kv_page_copy == "triton_cached"
+    copier = LayerPageCopier(caches, cache_launcher=cached)
+    if cached and not copier.cache_launcher:
+        raise RuntimeError("kv_page_copy=triton_cached requires NVIDIA CUDA and Triton 3.2.0")
+    # Compile on still-empty pages before the IPC worker declares readiness.
+    for pages in ([0], [0, 1]):
+        payload = copier.pack(pages)
+        if rank == 1 or (cfg.variant != "V1" and len(pages) == 1):
+            copier.unpack(pages, payload)
+        if cached and len(pages) == 1:
+            # Exercise the actual single-page path in both directions. The
+            # second pass must use the warmed launchers on a different page.
+            buffer = payload.squeeze(2)
+            for page in (0, 1):
+                copier.copy_page(page, buffer, gather=True)
+                copier.copy_page(page, buffer, gather=False)
+            if copier.launcher_hits != 2:
+                raise RuntimeError("triton_cached failed single-page launcher warmup")
+            copier.launcher_hits = 0  # Count only actual traffic over the worker lifetime.
+    torch.cuda.synchronize(caches[0].device)
+    return copier
+
+
 class Worker:
     def __init__(self, cfg, rank, commands, outgoing, incoming, results):
         self.cfg, self.rank = cfg, rank
@@ -47,16 +74,7 @@ class Worker:
         torch.cuda.set_device(self.device)
         self.engine = make_engine(cfg, self.role)
         self.caches = [layer.self_attn.kv_cache for layer in self.engine.runner.model.layers]
-        self.page_copier = None
-        if cfg.kv_page_copy == "triton":
-            from .page_copy import LayerPageCopier
-            self.page_copier = LayerPageCopier(self.caches)
-            # Compile on still-empty pages before the IPC worker declares readiness.
-            for pages in ([0], [0, 1]):
-                payload = self.page_copier.pack(pages)
-                if rank == 1 or (cfg.variant != "V1" and len(pages) == 1):
-                    self.page_copier.unpack(pages, payload)
-            torch.cuda.synchronize(self.device)
+        self.page_copier = make_page_copier(cfg, rank, self.caches)
         self.geometry = [len(self.caches), 2, cfg.block_size,
                          self.engine.runner.Hkv, self.engine.runner.D]
         self.page_bytes = self.caches[0][:, 0].numel() * 2 * len(self.caches)
@@ -93,6 +111,8 @@ class Worker:
         now = time.monotonic()
         if now - self.last_metrics >= .25:
             self.last_metrics = now
+            if self.cfg.kv_page_copy == "triton_cached":
+                fields["launcher_hits"] = self.page_copier.launcher_hits
             if Path("/proc/self/statm").exists():
                 fields.update(process_cpu_s=time.process_time(), pid=os.getpid(),
                               rss_bytes=int(Path("/proc/self/statm").read_text().split()[1])*os.sysconf("SC_PAGE_SIZE"))

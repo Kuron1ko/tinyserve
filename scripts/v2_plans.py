@@ -144,6 +144,11 @@ def optimization_plans(expansion, limited):
             rope[f"resume{tag}{suffix}"] = dict(
                 staged(port + 900, seeds, order), fused_rope=1, fused_rms=1,
                 resume_kv_bytes=mib << 20)
+        # Reuse the production history page layout and default backpressure.
+        for tag, mode in (("Off", "triton"), ("On", "triton_cached")):
+            rope[f"launch{tag}{suffix}"] = dict(
+                staged(port + 1000, seeds, order), fused_rope=1, fused_rms=1,
+                kv_page_copy=mode)
         # Run the smaller seed shard on the cards with more primary rounds.
         revisit_seeds = [0, 1] if suffix == "01" else [2, 3, 4]
         revisit_order = "A B0 B C D" if suffix == "01" else "B C D A B0"
