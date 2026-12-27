@@ -448,11 +448,13 @@ class V2Decode(CacheWorker, DecodeWorker):
             for i, page in enumerate(req.block_ids):
                 state[page] = PageState(kv.ref_cnt[page], kv.backed(page)
                                         or i*self.block >= req.num_computed_tokens, kv.busy(page))
+            remaining = max(0, req.params.max_tokens - len(req.output_ids)) if cfg.recovery_wait_weight else None
             active.append(Active(rid, len(req.output_ids), req.prompt_len, req.block_ids,
-                                 needs.get(rid, 0), rid in protected))
+                                 needs.get(rid, 0), rid in protected, remaining=remaining))
         plan = choose_victims(active, state, deficit, joint=cfg.variant in ("C", "D"),
                               G=cfg.cost_reference, lam=cfg.cost_weight, t_step=self.t_step,
-                              t_out=self.t_out, budget_ms=cfg.decision_budget_ms)
+                              t_out=self.t_out, budget_ms=cfg.decision_budget_ms,
+                              wait_weight=cfg.recovery_wait_weight)
         if not plan.victims:
             return False
         self.decision_id += 1

@@ -28,6 +28,7 @@ class Active:
     need: int = 0
     protected: bool = False
     busy: bool = False
+    remaining: int | None = None  # online max_tokens budget, never a future EOS
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,8 @@ class Plan:
     deficit: int
     groups: tuple[tuple[str, ...], ...]
     active_nodes: int
+    release_steps: int = 0
+    wait_cost: float = 0.0
 
     def metrics(self) -> dict:
         return dict(deficit=self.deficit, path=self.path, fallback=self.fallback,
@@ -60,7 +63,8 @@ class Plan:
                     selected=len(self.victims), release_pages=len(self.release),
                     writeback_pages=len(self.writeback), cancelled_need=self.cancelled_need,
                     residual=self.residual, cost=self.cost, decision_ms=self.elapsed_ms,
-                    active_nodes=self.active_nodes)
+                    active_nodes=self.active_nodes, release_steps=self.release_steps,
+                    wait_cost=self.wait_cost)
 
 
 @dataclass(slots=True)
@@ -218,6 +222,7 @@ def choose_victims(
     t_step: float = 1.0,
     t_out: float = 1.0,
     budget_ms: float | None = None,
+    wait_weight: float = 0.0,
 ) -> Plan:
     """Choose whole requests without mutating their references or statuses.
 
@@ -229,7 +234,7 @@ def choose_victims(
     started = time.perf_counter()
     if type(deficit) is not int or deficit < 0:
         raise ValueError("Expected a non-negative page deficit")
-    if not all(math.isfinite(x) and x >= 0 for x in (G, lam, t_step, t_out)) or G == 0:
+    if not all(math.isfinite(x) and x >= 0 for x in (G, lam, t_step, t_out, wait_weight)) or G == 0:
         raise ValueError("G must be positive and costs non-negative and finite")
     if budget_ms is not None and (not math.isfinite(budget_ms) or budget_ms < 0):
         raise ValueError("Invalid selection budget")
@@ -272,6 +277,38 @@ def choose_victims(
                 writes.add(page)
     node_count = 0
 
+    # A paused request often needs at least one other request to finish
+    # before it can reacquire its pages. Forecast the first survivor to
+    # exhaust its token budget. This is a proxy, not a release guarantee:
+    # shared pages, future expansions and early EOS can change the wait.
+    # Keep the one-page path linear by caching the two smallest budgets.
+    forecast = joint and wait_weight > 0
+    earliest = second = None
+    if forecast:
+        for i in _indices(available):
+            steps = active[i].remaining
+            if steps is None:
+                forecast = False
+                break
+            if type(steps) is not int or steps < 0:
+                raise ValueError("Expected nonnegative remaining token budget")
+            item = (steps, 1 << i)
+            if earliest is None or item < earliest:
+                second, earliest = earliest, item
+            elif second is None or item < second:
+                second = item
+
+    def until_release(mask):
+        if not forecast or not mask:
+            return 0
+        for item in (earliest, second):
+            if item is not None and not mask & item[1]:
+                return item[0]
+        return min((active[i].remaining for i in _indices(available & ~mask)), default=0)
+
+    def wait_cost(mask):
+        return wait_weight * t_step * until_release(mask) * mask.bit_count() if forecast else 0.0
+
     def plan(groups, path, fallback=None):
         chosen = sum(groups)  # the groups are disjoint bit masks
         released = frozenset(page for page in reclaimable if owners[page] & chosen == owners[page])
@@ -281,8 +318,10 @@ def choose_victims(
         cancelled = sum(active[i].need for i in _indices(chosen))
         residual = max(0, deficit - len(released) - cancelled)
         cost = len(written) * t_out + lam * t_step * sum(penalties[i] for i in _indices(chosen))
-        return Plan(ids, released, written, cancelled, residual, path, fallback, cost,
-                    (time.perf_counter() - started) * 1000, deficit, by_group, node_count)
+        wait = wait_cost(chosen) if not fallback else 0.0
+        return Plan(ids, released, written, cancelled, residual, path, fallback, cost + wait,
+                    (time.perf_counter() - started) * 1000, deficit, by_group, node_count,
+                    until_release(chosen) if not fallback else 0, wait)
 
     def order(i):
         req = active[i]
@@ -330,7 +369,7 @@ def choose_victims(
                     release += 1
                     copies += page in writes
             if release + active[i].need:
-                choice = (copies * t_out + lam * t_step * penalties[i], order(i), bit)
+                choice = (copies * t_out + lam * t_step * penalties[i] + wait_cost(bit), order(i), bit)
                 if best is None or choice < best:
                     best = choice
         if time.perf_counter() >= deadline:
@@ -358,7 +397,7 @@ def choose_victims(
             gain = node.release + node.need
             if not gain:
                 continue
-            cost = node.writes * t_out + lam * t_step * node.penalty
+            cost = node.writes * t_out + lam * t_step * node.penalty + wait_cost(chosen | mask)
             # Prefer the least costly sufficient subtree. If none fits, first
             # maximize physical releases, not the cancelled expansion count.
             key = ((0, cost, mask.bit_count(), gain, mask) if gain >= gap else

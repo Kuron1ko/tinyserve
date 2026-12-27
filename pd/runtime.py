@@ -140,7 +140,7 @@ class PDRuntime:
         allowed = {"variant", "gpu_pages_p", "gpu_pages_d", "cpu_pages", "headroom_tokens",
                    "efloor_blocks", "prefetch_k", "gpu_high", "gpu_low", "cpu_high", "cpu_low",
                    "cost_weight", "cost_reference", "pressure_factor", "recovery_slots",
-                   "decision_budget_ms", "revisit_epsilon"}
+                   "decision_budget_ms", "revisit_epsilon", "recovery_wait_weight"}
         if (not self.config.experiment_reset or self.config.variant == "V1"
                 or not isinstance(changes, dict) or set(changes)-allowed or changes.get("variant") == "V1"):
             raise ValueError("Reset only supports V2 policy changes")

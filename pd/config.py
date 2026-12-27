@@ -56,6 +56,7 @@ class PDConfig:
     recovery_slots: int = 1
     cost_reference: int = 256
     cost_weight: float = 1.0
+    recovery_wait_weight: float = 0.0
     decision_budget_ms: float = 4.0
     revisit_epsilon: float = 1.0
 
@@ -70,7 +71,8 @@ class PDConfig:
             raise ValueError("Invalid page limits or prefetch count")
         if not all(math.isfinite(v) and v > 0 for v in (
                 self.recovery_slots, self.cost_reference, self.decision_budget_ms, self.revisit_epsilon,
-                self.pressure_factor)) or not math.isfinite(self.cost_weight) or self.cost_weight < 0:
+                self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (
+                    self.cost_weight, self.recovery_wait_weight)):
             raise ValueError("Invalid V2 policy parameters")
         if self.decode_execution not in ("eager", "graph"):
             raise ValueError("decode_execution must be eager or graph")

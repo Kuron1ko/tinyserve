@@ -77,6 +77,42 @@ class TestStallTracker(unittest.TestCase):
 
 
 class TestPreemption(unittest.TestCase):
+    def test_release_wait_keeps_near_completion_request_running(self):
+        rows = [Active("soon", 100, 3, [0], remaining=2),
+                Active("later", 100, 5, [1, 2], remaining=70),
+                Active("last", 100, 7, [3, 4, 5], remaining=120)]
+        state = snapshot(rows)
+        off = choose_victims(rows, state, 1, joint=True)
+        self.assertEqual(off.victims, ("soon",))
+        self.assertEqual(off.wait_cost, 0)
+        on = choose_victims(rows, state, 1, joint=True, wait_weight=.5, t_step=10)
+        self.assertEqual(on.victims, ("later",))
+        self.assertEqual((on.release_steps, on.metrics()["wait_cost"]), (2, 10))
+        self.assertAlmostEqual(on.cost, 2 + 10 * (1 + 100 / 356) + 10)
+        fallback = choose_victims(rows, state, 1, joint=True, budget_ms=0, wait_weight=1)
+        self.assertEqual(fallback.wait_cost, 0)
+        self.assertEqual(fallback.victims, choose_victims(rows, state, 1).victims)
+
+    def test_release_wait_counts_survivors_outside_subtree(self):
+        rows = [Active("a", 10, 5, [0, 1], remaining=1),
+                Active("b", 20, 5, [0, 2], remaining=2),
+                Active("c", 20, 5, [3, 4, 5, 6, 7], remaining=80)]
+        state = snapshot(rows)
+        original = choose_victims(rows, state, 3, joint=True)
+        self.assertEqual(set(original.victims), {"a", "b"})
+        chosen = choose_victims(rows, state, 3, joint=True, wait_weight=1)
+        self.assertEqual(chosen.victims, ("c",))
+        self.assertEqual(chosen.release_steps, 1)
+        rows[2] = Active("c", 20, 5, [3, 4, 5, 6, 7], protected=True, remaining=80)
+        forced = choose_victims(rows, state, 3, joint=True, wait_weight=1)
+        self.assertEqual(forced.wait_cost, 160)
+        self.assertEqual(forced.victims, original.victims)
+        rows[2] = Active("c", 20, 5, [3, 4, 5, 6, 7])
+        missing = choose_victims(rows, state, 3, joint=True, wait_weight=1)
+        self.assertEqual((missing.victims, missing.wait_cost), (original.victims, 0))
+        with self.assertRaises(ValueError):
+            choose_victims(rows, state, 1, wait_weight=-1)
+
     def test_no_per_token_traversal_and_single_survivor(self):
         rows = [Active("a", 1, 4, (1,)), Active("b", 1, 4, (2,))]
         no_gap = choose_victims(rows, None, 0, joint=True)
