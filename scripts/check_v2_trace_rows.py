@@ -12,6 +12,8 @@ different token. Reject cases with an unproven first-turn source or D hit.
 Use --recency with one recency directory for an isolated shape experiment:
 for D hits, substitute the full reconstructed P prefix and flag this in the
 report. This does not validate the bytes of D's resident copies.
+Use --prefill-tiles --plan shapes.json --output replay.json for paired P
+kernel plans exported by prepare_v2_rope_rows.py --prefill-tiles.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -182,7 +184,19 @@ def validate(case, inputs):
             raise ValueError("Invalid decode cursor or predecessor")
 
 
-def replay(runner, inputs, case, mode):
+def _run_prefill(runner, batch, prefill_tiles):
+    if prefill_tiles is None:
+        return runner.run(batch)
+    # This single runner stands in for both workers. Never change D's config.
+    previous = runner.cfg.prefill_tiles
+    runner.cfg.prefill_tiles = prefill_tiles
+    try:
+        return runner.run(batch)
+    finally:
+        runner.cfg.prefill_tiles = previous
+
+
+def replay(runner, inputs, case, mode, *, prefill_tiles=None):
     import numpy as np
     import torch
     from serve import Request, SamplingParams, ScheduledRequest
@@ -237,7 +251,7 @@ def replay(runner, inputs, case, mode):
             for cache, data in zip(caches, saved[src, page]):
                 cache[:, page+1].copy_(data)
         for batch in turn["batches"]:
-            samples, scores = runner.run(prepare(batch))
+            samples, scores = _run_prefill(runner, prepare(batch), prefill_tiles)
         for page in needed[i]:
             saved[i, page] = [c[:, page+1].clone() for c in caches]
         finished = [active for active, s, n, length in batch if s+n == length]
@@ -331,11 +345,17 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--headroom", action="store_true")
     mode.add_argument("--recency", action="store_true", help="Replay D off/on with full P prefixes")
+    mode.add_argument("--prefill-tiles", action="store_true", help="Replay a paired prefill_tiles plan")
     parser.add_argument("--export-expected", type=Path, help="Write original token samples separately")
     parser.add_argument("--workload", type=Path, default=Path("artifacts/frozen/evaluation.jsonl"))
     parser.add_argument("--model", type=Path, default=Path("models/Qwen2.5-1.5B"))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.prefill_tiles:
+        if not args.plan or not args.output or args.roots or args.export_plan or args.export_expected:
+            parser.error("Use --prefill-tiles with --plan and --output from a paired matrix export")
+        from scripts.prepare_v2_rope_rows import main as paired_main
+        return paired_main()
     if bool(args.roots) == bool(args.plan):
         parser.error("Provide either the input run directories or --plan")
     if args.plan and (args.headroom or args.recency or args.export_expected):
@@ -349,6 +369,8 @@ def main():
         cases = json.loads(args.plan.read_bytes()) if args.plan else loader(args.roots)
     if not cases:
         parser.error("Empty plan")
+    if any(k.startswith("prefill_tiles/") for k in cases):
+        parser.error("Use --prefill-tiles to replay this paired kernel plan")
     if args.export_expected:
         args.export_expected.parent.mkdir(parents=True, exist_ok=True)
         args.export_expected.write_text(json.dumps({k: v["expected"] for k, v in cases.items()},

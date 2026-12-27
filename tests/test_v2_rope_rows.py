@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from pd.agentic import encode, token_digest
+from scripts import check_v2_trace_rows as rows
 from scripts.prepare_v2_rope_rows import collect, main, mode, summarize, verify
 from scripts.run_v2_matrix import jobs, read
 from scripts.v2_plans import optimization_plans, plans
@@ -117,6 +118,106 @@ class RopeRowsTests(unittest.TestCase):
             collect([self.pair(1, rms=True)[::-1]], rms=True)
         with self.assertRaisesRegex(ValueError, "fused_rms"):
             collect([self.pair(2, fixed=1)])
+
+    def tiles_pair(self, seed):
+        roots = [self.root / f"tiles{seed}_{i}" for i in range(2)]
+        for i, root in enumerate(roots):
+            server = root / "servers" / "1"
+            server.mkdir(parents=True)
+            (server / "command.json").write_bytes(encode(dict(devices="2,3" if seed else "0,1")))
+            flags = dict(fused_rope=1, fused_rms=1, prefill_tiles=i)
+            cfg = dict(**flags, input_staging="prefill", attention_backend="triton_split_decode",
+                       decode_execution="graph", overlap_schedule=1, block_size=256,
+                       max_num_seqs=16, max_model_len=16384, max_batched_tokens=1024)
+            matrix = dict(**flags, suites=[dict(name="gpu", variants=["C", "D"], seeds=[seed])])
+            (root / "matrix.json").write_bytes(encode(matrix))
+            for job in jobs(matrix):
+                path = write_round(root, job, extra=cfg)
+                row = path / "results.jsonl"
+                tokens = [1 + i, 2] if job["variant"] == "C" else [1, 2 + i]
+                row.write_bytes(encode(dict(read(row), turn=0, input_tokens=256,
+                                            output_token_ids=tokens, output_sha256=token_digest(tokens))))
+                with (path / "events.jsonl").open("ab") as f:
+                    for event in [dict(kind="cache_lookup", rid="r", role=role, l1_pages=0, l2_pages=0)
+                                  for role in ("P", "D")] + [
+                            dict(kind="prefill_step", rid="r", start_s=1, start=0, tokens=256),
+                            dict(kind="decode_batch", rid=None, rids=["r"], lookahead=False)]:
+                        f.write(b"\n" + encode(event))
+        return roots
+
+    def test_tiles_multiple_versions_and_subset_keep_both_recorded_shapes(self):
+        left, right = self.tiles_pair(0), self.tiles_pair(3)
+        shape, expected = self.root / "plan.json", self.root / "expected.json"
+        for variants in (["D", "C"], ["D"]):
+            with patch("builtins.print"):
+                main(["--prefill-tiles", *map(str, left), "--also-pair", *map(str, right),
+                      "--versions", *variants, "--export-plan", str(shape), "--export-expected", str(expected)])
+            cases = read(shape)
+            self.assertEqual(mode(cases), "prefill_tiles")
+            self.assertEqual(set(cases), {f"prefill_tiles/{v}/s{s}/client-0/{arm}" for v in variants
+                                          for s in (0, 3) for arm in ("off", "on")})
+            self.assertEqual(cases.keys(), read(expected).keys())
+            for name, case in cases.items():
+                self.assertNotIn("expected", case)
+                self.assertEqual(len(case["decode"]), int("/D/" in name))
+        with self.assertRaisesRegex(ValueError, "Unknown or repeated"):
+            collect([left], prefill_tiles=True, versions=["A"])
+        with self.assertRaisesRegex(ValueError, "prefill_tiles"):
+            collect([left[::-1]], prefill_tiles=True)
+        with self.assertRaisesRegex(ValueError, "separate"):
+            collect([left], prefill_tiles=True, rms=True)
+        for folder in left:
+            cfg = folder / "matrix.json"
+            cfg.write_bytes(encode(dict(read(cfg), fused_rms=0)))
+        with self.assertRaisesRegex(ValueError, "fused_rms"):
+            collect([left], prefill_tiles=True)
+
+    def test_tiles_only_switch_p_and_compare_tokens_logits_and_both_kv_digests(self):
+        cases = collect([self.tiles_pair(0)], prefill_tiles=True)
+        runner, select = Mock(decode_graph_replays=0, cfg=SimpleNamespace(prefill_tiles=False)), Mock()
+        runner.run.side_effect = lambda batch: runner.cfg.prefill_tiles
+        seen = []
+
+        def replay(runner, inputs, case, staging, *, prefill_tiles):
+            seen.append(rows._run_prefill(runner, [], prefill_tiles))
+            self.assertFalse(runner.cfg.prefill_tiles)
+            runner.decode_graph_replays += len(case["decode"])
+            return dict(tokens=case["expected"], logits="logits", p_kv="p", d_kv="d" if case["decode"] else None)
+
+        modules = {"torch": SimpleNamespace(inference_mode=nullcontext, set_num_threads=Mock(), __version__="test",
+                                            cuda=SimpleNamespace(get_device_name=lambda: "mock")),
+                   "serve": SimpleNamespace(Config=Mock(), ModelRunner=lambda cfg: runner),
+                   "scripts.check_v2_rope": SimpleNamespace(select=select)}
+        with patch.dict("sys.modules", modules), patch.object(rows, "prompts", return_value={"prompt": [1]*256}), \
+                patch.object(rows, "replay", side_effect=replay):
+            report = verify(cases, self.root, self.root)
+        select.assert_called_once_with(runner, True, {}, rms=True)
+        runner.capture_cuda_graphs.assert_called_once_with()
+        self.assertEqual(seen, [False]*4 + [True]*4)
+        self.assertEqual(runner.decode_graph_replays, 4)
+        observed = {k: c["expected"] for k, c in cases.items()}
+        self.assertEqual(summarize(report, observed)["unreproduced"], [])
+        self.assertEqual(summarize(report)["operator_mismatches"], [])
+        plan, output = self.root / "plan.json", self.root / "result.json"
+        rows.export_plan(plan, cases)
+        argv = ["check_v2_trace_rows.py", "--prefill-tiles", "--plan", str(plan),
+                "--model", str(self.root), "--output", str(output)]
+        with patch("sys.argv", argv), patch("builtins.print"), \
+                patch("scripts.prepare_v2_rope_rows.verify", return_value=report):
+            rows.main()
+        self.assertEqual(read(output), report)
+        name = "prefill_tiles/D/s0/client-0/on"
+        on = report["cases"][name]["on"]
+        for key in ("logits", "tokens", "p_kv", "d_kv"):
+            with patch.dict(on, {key: [8, 9] if key == "tokens" else "changed"}):
+                self.assertEqual(summarize(report)["operator_mismatches"], [name])
+        del on["logits"]
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            summarize(report)
+        runner.run.side_effect = RuntimeError("broken")
+        with self.assertRaisesRegex(RuntimeError, "broken"):
+            rows._run_prefill(runner, [], True)
+        self.assertFalse(runner.cfg.prefill_tiles)
 
     def test_lru_triplet_exports_only_d_and_checks_fused_output_for_both_arms(self):
         matrix = optimization_plans({}, plans("model", Path("frozen"), "slo")["limited"])["lru01"]

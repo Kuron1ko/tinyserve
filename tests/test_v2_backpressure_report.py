@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from pd.agentic import encode
-from scripts.analyze_v2_backpressure import main, request_waits, summarize, transitions
+from scripts.analyze_v2_backpressure import main, prefill_work, request_waits, summarize, transitions
 from scripts.run_v2_matrix import read
 from tests.test_v2_trials import make_matrix
 
@@ -51,6 +51,17 @@ class BackpressureReportTests(unittest.TestCase):
                          (4000, 2000, 1000))
         self.assertEqual((row["grant_ms"], row["prefill_after_grant_ms"], row["staging_ms"]),
                          (2000, 1000, 1000))
+        self.assertEqual((row["admitted_to_prefill_end_ms"], row["prefill_end_to_first_ms"]),
+                         (4000, 3000))
+        events[3].update(start_s=5.5, tokens=256)
+        events[5].update(start_s=7.5, tokens=2)
+        steps = {}
+        request_waits(events, clients, edges, steps=steps)
+        self.assertEqual(steps, {5.5: [256], 7.5: [2]})
+        steps[5.5].append(16)
+        steps[7.5].append(255)
+        self.assertEqual(prefill_work(steps), dict(batches=2, tokens=529,
+                         max_query_ge_256_batches=1, max_query_ge_256_tokens=272))
         events[4].update(layer="gpu", time=8.5)
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             request_waits(events, clients, edges)
@@ -58,6 +69,8 @@ class BackpressureReportTests(unittest.TestCase):
         row = request_waits(events, clients, edges)["c"]
         self.assertEqual((row["prefill_after_grant_ms"], row["handoff_ms"], row["staging_ms"]),
                          (0, 1500, 0))
+        self.assertEqual((row["admitted_to_prefill_end_ms"], row["prefill_end_to_first_ms"]),
+                         (4000, 3000))  # Grant after the last P step
         with self.assertRaisesRegex(ValueError, "repeated"):
             request_waits(events + [mark(13, "recover")], clients, edges)
 

@@ -4,6 +4,8 @@ Local: prepare_v2_rope_rows.py ropeOff01 ropeOn01 --also-pair ropeOff23 ropeOn23
        --export-plan shapes.json --export-expected expected.json
    or: prepare_v2_rope_rows.py --rms rmsOff01 rmsOn01 --also-pair rmsOff23 rmsOn23
        --export-plan shapes.json --export-expected expected.json
+   or: prepare_v2_rope_rows.py --prefill-tiles tilesOff01 tilesOn01 --also-pair tilesOff23 tilesOn23
+       --versions A B0 B C D --export-plan shapes.json --export-expected expected.json
    or: prepare_v2_rope_rows.py --resume-kv resumeLow01 resumeHigh01 --also-pair resumeLow23 resumeHigh23
        --export-plan shapes.json --export-expected expected.json
    or: prepare_v2_rope_rows.py --page-launch launchOff01 launchOn01 --also-pair launchOff23 launchOn23
@@ -32,14 +34,17 @@ from scripts.compare_v2_trials import compare
 from scripts.run_v2_matrix import read
 
 
-RESUME, PAGE_LAUNCH = "resume_kv_bytes", "kv_page_copy"
+RESUME, PAGE_LAUNCH, TILES = "resume_kv_bytes", "kv_page_copy", "prefill_tiles"
 FIXED = {RESUME: [128 << 20, 224 << 20], PAGE_LAUNCH: ["triton", "triton_cached"]}
-LABELS = {"fused_rms": ("off", "on"), RESUME: ("128MiB", "224MiB"), PAGE_LAUNCH: FIXED[PAGE_LAUNCH]}
+LABELS = {"fused_rms": ("off", "on"), TILES: ("off", "on"),
+          RESUME: ("128MiB", "224MiB"), PAGE_LAUNCH: FIXED[PAGE_LAUNCH]}
 SCOPE = "Generation shapes only. KV page copies, transport and scheduling are not tested."
 
 
 def _check_shape(cfg, switch="fused_rope"):
-    if switch in FIXED and (cfg.get("fused_rope"), cfg.get("fused_rms")) != (1, 1):
+    if switch != TILES and cfg.get(TILES, 0):
+        raise ValueError("Use --prefill-tiles for runs with prefill_tiles enabled")
+    if (switch in FIXED or switch == TILES) and (cfg.get("fused_rope"), cfg.get("fused_rms")) != (1, 1):
         raise ValueError("Fixed-shape replay requires fused_rope=1 and fused_rms=1")
     if switch == "fused_rms" and cfg.get("fused_rope") != 1:
         raise ValueError("RMSNorm replay requires fused_rope=1 in both arms")
@@ -87,18 +92,19 @@ def collect_lru(root):
     return cases
 
 
-def collect(pairs, *, rms=False, resume_kv=False, page_launch=False):
-    choices = [k for k, enabled in (("fused_rms", rms), (RESUME, resume_kv), (PAGE_LAUNCH, page_launch)) if enabled]
+def collect(pairs, *, rms=False, resume_kv=False, page_launch=False, prefill_tiles=False, versions=None):
+    choices = [k for k, enabled in (("fused_rms", rms), (RESUME, resume_kv), (PAGE_LAUNCH, page_launch),
+                                  (TILES, prefill_tiles)) if enabled]
     if len(choices) > 1:
         raise ValueError("Replay modes must be separate")
-    return _collect(pairs, choices[0] if choices else "fused_rope")
+    return _collect(pairs, choices[0] if choices else "fused_rope", versions)
 
 
-def _collect(pairs, switch):
-    if switch in FIXED:
+def _collect(pairs, switch, versions=None):
+    if switch in FIXED or switch == TILES:
         for pair in pairs:
             left, right = (read(root / "matrix.json") for root in pair)
-            if ([left.pop(switch, None), right.pop(switch, None)] != FIXED[switch] or left != right
+            if ([left.pop(switch, None), right.pop(switch, None)] != FIXED.get(switch, [0, 1]) or left != right
                     or left.get("fused_rope") != 1 or left.get("fused_rms") != 1):
                 raise ValueError("Expected identical fused_rope=1 fused_rms=1 matrices except "
                                  f"{switch} ({' then '.join(LABELS[switch])})")
@@ -108,7 +114,7 @@ def _collect(pairs, switch):
                 cfg = read(root / "matrix.json")
                 if cfg.get("fused_rope") != 1 or cfg.get("fused_rms") != arm:
                     raise ValueError("Expected fused_rope=1 and explicit fused_rms off/on matrices")
-    trial = compare(*pairs[0], "gpu", allow=[switch], also_pairs=pairs[1:])
+    trial = compare(*pairs[0], "gpu", versions=versions, allow=[switch], also_pairs=pairs[1:])
     sources = {seed: pair["roots"] for pair in trial.get("pairs", []) for seed in pair["seeds"]}
     cases = {}
     for version, item in trial["versions"].items():
@@ -160,15 +166,19 @@ def verify(cases, model, workload):
                                     max_num_batched_tokens=1024, gpu_memory_utilization=.8))
         runner.allocate_kv_cache()
         for arm in (("fused",) if source in FIXED else ("off", "on")):
-            if source in LABELS:
-                select(runner, arm != "off", {}, rms=True)
-            else:
-                select(runner, arm == "on", {})
-            if any(c["decode"] for c in cases.values()):
-                runner.capture_cuda_graphs()
+            # Both tile arms use the same fused decode graph. Only the eager
+            # P forwards change, including the rows that produced cached pages.
+            if source != TILES or arm == "off":
+                if source in LABELS:
+                    select(runner, source == TILES or arm != "off", {}, rms=True)
+                else:
+                    select(runner, arm == "on", {})
+                if any(c["decode"] for c in cases.values()):
+                    runner.capture_cuda_graphs()
+            options = dict(prefill_tiles=arm == "on") if source == TILES else {}
             for name, case in cases.items():
                 start = runner.decode_graph_replays
-                report[name][arm] = rows.replay(runner, inputs, case, "prefill")
+                report[name][arm] = rows.replay(runner, inputs, case, "prefill", **options)
                 if runner.decode_graph_replays - start != len(case["decode"]):
                     raise RuntimeError(f"Missing D graph replay in {name}/{arm}")
     result = dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, mode=source, cases=report)
@@ -186,6 +196,13 @@ def summarize(report, expected=None):
         raise ValueError("Replay mode does not match sample labels")
     if source in FIXED and any("fused" not in c or "off" in c or "on" in c for c in cases.values()):
         raise ValueError("Expected a single fused result per shape")
+    if source == TILES:
+        for name, case in cases.items():
+            for arm in LABELS[TILES]:
+                sample = case.get(arm, {})
+                if (not sample.get("tokens") or not sample.get("logits") or not sample.get("p_kv")
+                        or "d_kv" not in sample or bool(sample["d_kv"]) != (len(sample["tokens"]) > 1)):
+                    raise ValueError(f"Incomplete token, logits or KV evidence for {name}/{arm}")
     result = dict(mode=source, shapes=len(cases), substituted=sum(bool(c["substituted_d_pages"]) for c in cases.values()),
                   operator_mismatches=None if source in FIXED else
                   [name for name, c in cases.items() if c["off"] != c["on"]])
@@ -217,16 +234,22 @@ def main(argv=None):
     switches.add_argument("--l2-lru", action="store_true", help="Export only D off/on disagreements in one lru matrix")
     switches.add_argument("--rms", action="store_const", dest="switch", const="fused_rms",
                           help="Toggle RMSNorm with RoPE fused in both arms")
+    switches.add_argument("--prefill-tiles", action="store_const", dest="switch", const=TILES,
+                          help="Toggle P tiles with fused RoPE and RMSNorm in both arms")
     switches.add_argument("--resume-kv", action="store_const", dest="switch", const=RESUME,
                           help="Replay 128/224 MiB with both kernels fused")
     switches.add_argument("--page-launch", action="store_const", dest="switch", const=PAGE_LAUNCH,
                           help="Replay triton/triton_cached generation shapes only, without KV page copies")
     p.add_argument("--also-pair", type=Path, nargs=2, action="append", default=[])
+    p.add_argument("--versions", nargs="+", choices=("A", "B0", "B", "C1", "C", "D"),
+                   help="Export only these matrix variants, default all available")
     for flag in ("export-plan", "export-expected", "plan", "output", "report", "expected"):
         p.add_argument("--" + flag, type=Path)
     p.add_argument("--model", type=Path, default=Path("models/Qwen2.5-1.5B"))
     p.add_argument("--workload", type=Path, default=Path("artifacts/frozen/evaluation.jsonl"))
     args = p.parse_args(argv)
+    if args.versions and (not args.roots or args.l2_lru):
+        p.error("--versions selects variants during paired matrix export only")
     if args.roots or args.l2_lru:
         if not args.export_plan or args.plan or args.report:
             p.error("Provide a matrix and --export-plan")
@@ -237,7 +260,7 @@ def main(argv=None):
         else:
             if len(args.roots) != 2:
                 p.error("Provide two matrices and --export-plan")
-            cases = _collect([args.roots, *args.also_pair], args.switch or "fused_rope")
+            cases = _collect([args.roots, *args.also_pair], args.switch or "fused_rope", args.versions)
         rows.export_plan(args.export_plan, cases)
         if args.export_expected:
             save(args.export_expected, {k: v["expected"] for k, v in cases.items()})

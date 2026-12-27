@@ -76,10 +76,29 @@ def summarize(runs):
                 **{k: gate(k + "_paused") for k in GATES})
 
 
-def request_waits(events, clients, edges):
+def prefill_work(steps):
+    """Count P forwards once per start time, including mixed-length batches.
+
+    Only the query-length gate is known here. These counts do not establish
+    what kernel ran, and an intermediate step can return before CUDA finishes.
+    """
+    tokens = long_tokens = long_batches = 0
+    for lengths in steps.values():
+        total = sum(lengths)
+        tokens += total
+        if max(lengths) >= 256:
+            long_tokens += total
+            long_batches += 1
+    return dict(batches=len(steps), tokens=tokens, max_query_ge_256_batches=long_batches,
+                max_query_ge_256_tokens=long_tokens)
+
+
+def request_waits(events, clients, edges, *, steps=None):
     """Disjoint server intervals, with concurrent P work charged to D grant wait.
 
     Admission/forward overlaps are annotations. Never add them to the intervals.
+    The alternate split at the final P step includes dispatch, other requests
+    and backpressure on P. It overlaps grant latency and is not a GPU timer.
     These measurements require early reservations and no preemptions.
     """
     stamps = {r["request_id"]: {} for r in clients}
@@ -99,6 +118,11 @@ def request_waits(events, clients, edges):
             key = "grant"
         elif role == "P" and kind == "prefill_step":
             key = "prefill"
+            if steps is not None:
+                start, tokens = event["start_s"], event["tokens"]
+                if not math.isfinite(start) or start > event["time"] or type(tokens) is not int or tokens <= 0:
+                    raise ValueError("Invalid P batch event")
+                steps.setdefault(start, []).append(tokens)
         elif role == "D" and kind == "token" and event["index"] == 0:
             key = "first"
         else:
@@ -133,6 +157,8 @@ def request_waits(events, clients, edges):
         keys = ("admission_ms", "reserve_dispatch_ms", "grant_ms", "prefill_after_grant_ms",
                 "handoff_ms", "staging_ms", "commit_to_first_ms")
         rows[label] = dict(zip(keys, (1000 * (b-a) for a, b in zip(times, times[1:]))),
+                           admitted_to_prefill_end_ms=1000*(s["prefill"]-s["admit"]),
+                           prefill_end_to_first_ms=1000*(s["first"]-s["prefill"]),
                            admission_paused_ms=overlap(s["entry"], s["admit"], "admission"),
                            forward_paused_ms=overlap(s["admit"], s["prefill"], "forward"),
                            client_ttft_ms=1000 * c["token_times_s"][0], layer=s["layer"])
@@ -160,8 +186,10 @@ def build(roots, suite="gpu", versions=DEFAULT, *, requests=False):
                 raise ValueError(f"{folder}: {exc}") from exc
             row = seeds[seed] = dict(**summarize([edges]), transitions=edges)
             if requests:
+                steps = {}
                 row["requests"] = request_waits(read_rows(folder / "events.jsonl"),
-                                                list(read_rows(folder / "results.jsonl")), edges)
+                                                list(read_rows(folder / "results.jsonl")), edges, steps=steps)
+                row["prefill"] = prefill_work(steps)
             opened = [k for k in GATES if row[k]["unfinished"]]
             if opened:
                 report["unfinished_runs"].append(dict(seed=seed, version=version, gates=opened))
