@@ -18,6 +18,7 @@ from .config import COST_POLICIES
 from .transport import TensorChannel, unpack_pages
 from .profiling import ForwardProfiler
 from .decode import DecodeExecutor, IncomingRelay, WakeQueue
+from .event_batch import CacheEventBatch
 
 
 def drain(q, limit=256):
@@ -74,6 +75,10 @@ class Worker:
     def event(self, kind, rid=None, **fields):
         self.results.put({"kind": kind, "role": self.role, "rid": rid,
                           "time": time.monotonic(), **fields})
+
+    def flush_cache_events(self):
+        if isinstance(self.results, CacheEventBatch):
+            self.results.flush()
 
     def state(self, rid, name, **fields):
         self.event("state", rid, state=name, **fields)
@@ -638,6 +643,8 @@ def worker_main(cfg, rank, init_method, commands, outgoing, incoming, results):
         if cfg.variant != "V1":
             from .v2_workers import V2Prefill, V2Decode
             workers = (V2Prefill, V2Decode)
+            if cfg.cache_event_batch > 1:
+                results = CacheEventBatch(results, cfg.cache_event_batch)
         worker = workers[rank](cfg, rank, commands, outgoing, incoming, results)
         worker.run()
     except BaseException:
@@ -649,5 +656,9 @@ def worker_main(cfg, rank, init_method, commands, outgoing, incoming, results):
                 worker.close()
             except Exception:
                 print(f"[{worker.role}] Worker shutdown failed:\n{traceback.format_exc()}", flush=True)
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        try:
+            if isinstance(results, CacheEventBatch):
+                results.flush()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()

@@ -18,6 +18,11 @@ from scripts.run_v2_matrix import jobs, next_attempt, read, run
 def decode_mode(config):
     # The runner captures CUDA graphs at startup. /v2/reset only changes policy.
     suites = config.get("suites", [])
+    batch = config.get("cache_event_batch", 1)
+    if (type(batch) is not int or batch < 1 or "cache_event_batch" in config.get("settings", {})
+            or any("cache_event_batch" in s or "cache_event_batch" in s.get("settings", {})
+                   or (batch > 1 and "V1" in s.get("variants", ())) for s in suites)):
+        raise ValueError("cache_event_batch must be a positive top-level V2 launch setting")
     if ("attention_backend" in config.get("settings", {})
             or any("attention_backend" in s or "attention_backend" in s.get("settings", {}) for s in suites)
             or config.get("attention_backend", "triton") not in ("triton", "triton_split_decode")):
@@ -69,7 +74,7 @@ def server(config, devices, variant, logdir):
            "--max-num-seqs", "16", "--max-model-len", "16384", "--reserve-timing", "admission",
            "--trace", str(trace)]
     if variant != "V1":
-        cmd += ["--experiment-reset", "1"]
+        cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
     (logdir/"command.json").write_text(json.dumps(dict(command=cmd, devices=devices, decode_execution=mode)))
     with (logdir / "server.log").open("w") as log:
         child = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,

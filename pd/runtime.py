@@ -10,6 +10,8 @@ import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from .event_batch import unpack_events
+
 
 class PDRuntime:
     def __init__(self, config, trace_path=None):
@@ -88,24 +90,41 @@ class PDRuntime:
                 pass
 
     def _read(self):
-        while not self.closed:
+        # During batched shutdown keep draining until the producers have flushed.
+        drain = self.config.cache_event_batch > 1
+        while not self.closed or drain:
             try:
-                event = self.results.get(timeout=.2)
+                message = self.results.get(timeout=.2)
             except queue.Empty:
                 dead = [p for p in self.processes if p.exitcode is not None]
                 if dead and not self.closed:
                     self._fail_all("worker_exited: " + ", ".join(p.name for p in dead))
                     return
                 continue
+            if message is None and self.closed:
+                return
+            try:
+                self._consume(message)
+            except Exception as exc:
+                self._fail_all(f"Worker result handling failed: {exc}")
+                return
+
+    def _consume(self, message):
+        events = unpack_events(message, self.config.cache_event_batch)
+        if self.trace or self.diagnostics:
+            # Keep the original JSONL schema and flush before exposing a reset
+            # or metrics barrier. The matrix runner slices the file by byte offset.
+            lines = "".join(json.dumps(event) + "\n" for event in events)
             if self.trace:
-                self.trace.write(json.dumps(event) + "\n")
+                self.trace.write(lines)
                 self.trace.flush()
             if self.diagnostics:
-                self.diagnostics.write(json.dumps(event) + "\n")
+                self.diagnostics.write(lines)
                 now = time.monotonic()
                 if now - self.last_diagnostic_flush >= 1:
                     self.diagnostics.flush()
                     self.last_diagnostic_flush = now
+        for event in events:
             kind, role = event["kind"], event.get("role")
             if kind == "location" and self.directory:
                 self.directory.update(event)
@@ -237,6 +256,8 @@ class PDRuntime:
                 process.join()
         self._close_channels()
         if self.reader:
+            if self.config.cache_event_batch > 1:
+                self.results.put(None)
             self.reader.join(timeout=1)
         if self.trace:
             self.trace.close()

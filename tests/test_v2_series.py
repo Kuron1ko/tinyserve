@@ -15,6 +15,11 @@ class SeriesModeTests(unittest.TestCase):
                     {"settings": {"attention_backend": "triton"}}):
             with self.assertRaisesRegex(ValueError, "attention_backend"):
                 v2_series.decode_mode(cfg)
+        for cfg in ({"cache_event_batch": -1}, {"cache_event_batch": True},
+                    {"cache_event_batch": 32, "suites": [{"variants": ["V1"]}]},
+                    {"settings": {"cache_event_batch": 3}}):
+            with self.assertRaisesRegex(ValueError, "cache_event_batch"):
+                v2_series.decode_mode(cfg)
 
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -52,6 +57,7 @@ class SeriesModeTests(unittest.TestCase):
                     cfg["decode_execution"] = explicit
                 if explicit == "graph":
                     cfg["attention_backend"] = "triton_split_decode"
+                    cfg["cache_event_batch"] = 32
                 mode = explicit or "eager"
                 metrics = {"workers": {"P": {"decode_execution": "eager"},
                                        "D": {"decode_execution": mode, "decode_graph_replays": 14 if mode == "graph" else 0}}}
@@ -66,6 +72,9 @@ class SeriesModeTests(unittest.TestCase):
                                      cfg.get("attention_backend", "triton"))
                     self.assertEqual(cmd[cmd.index("--host") + 1], "127.0.0.1")
                     self.assertEqual("--experiment-reset" in cmd, variant != "V1")
+                    if variant != "V1":
+                        self.assertEqual(cmd[cmd.index("--cache-event-batch") + 1],
+                                         str(cfg.get("cache_event_batch", 1)))
                     self.assertEqual(record["decode_execution"], mode)
                     self.assertEqual(v2_series.read(logdir / "warmup_metrics.json"), metrics)
                     self.assertNotIn("decode_execution", next(v2_series.jobs(cfg))["reset"])

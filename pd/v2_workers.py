@@ -50,6 +50,7 @@ class CacheWorker:
         self.event("reset", generation=m["generation"])
 
     def metrics(self, **fields):
+        self.flush_cache_events()
         if time.monotonic() - self.last_metrics >= .25:
             super().metrics(**fields, cache=self.kv.stats(), variant=self.cfg.variant,
                             physical_capacity=self.caches[0].shape[1]-1)

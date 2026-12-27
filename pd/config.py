@@ -59,10 +59,15 @@ class PDConfig:
     recovery_wait_weight: float = 0.0
     decision_budget_ms: float = 4.0
     revisit_epsilon: float = 1.0
+    cache_event_batch: int = 1  # V2 worker -> runtime IPC, fixed for the service lifetime
 
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
             raise ValueError("Unknown V2 experiment variant")
+        if type(self.cache_event_batch) is not int or self.cache_event_batch < 1:
+            raise ValueError("cache_event_batch must be a positive integer")
+        if self.variant == "V1" and self.cache_event_batch != 1:
+            raise ValueError("Cache event batching requires V2")
         if self.variant != "V1":
             object.__setattr__(self, "reserve_timing", "admission")
         if not (0 <= self.gpu_low < self.gpu_high <= 1 and 0 <= self.cpu_low < self.cpu_high <= 1):
