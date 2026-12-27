@@ -197,10 +197,12 @@ def build_parser(description=__doc__):
                         help="Maximum V2 D history pages per transfer task (default 1 disables batching)")
     parser.add_argument("--input-staging", choices=("legacy", "prefill", "decode", "both"),
                         default=defaults.input_staging, help="V2 packed prefill / persistent graph inputs")
+    parser.add_argument("--l2-recency", type=int, choices=(0, 1), default=defaults.l2_recency,
+                        help="V2.3 only: limit reused L2 eviction scores by leaf age (default: 0)")
     parser.add_argument("--cap-headroom", type=int, choices=(0, 1), default=defaults.cap_headroom,
                         help="Limit V2 decode headroom to max_tokens minus one (default: 0)")
     excluded = {"model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
-                "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom"}
+                "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom", "l2_recency"}
     for field in fields(PDConfig):
         if field.name not in excluded:
             value = getattr(defaults, field.name)

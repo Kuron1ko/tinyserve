@@ -71,6 +71,8 @@ class PDConfig:
     input_staging: str = "legacy"  # Controls input assembly only, independent of PD scheduling
     cap_headroom: int = 0  # 1 limits reservation to the declared output's KV requirements
 
+    l2_recency: int = 0  # V2.3 only, limit L2 eviction scores by leaf recency
+
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
             raise ValueError("Unknown V2 experiment variant")
@@ -108,6 +110,9 @@ class PDConfig:
                 self.pressure_factor)) or not all(math.isfinite(v) and v >= 0 for v in (
                     self.cost_weight, self.recovery_wait_weight)):
             raise ValueError("Invalid V2 policy parameters")
+        if (type(self.l2_recency) is not int or self.l2_recency not in (0, 1)
+                or (self.variant != "D" and self.l2_recency)):
+            raise ValueError("l2_recency must be 0 or 1 and requires V2.3 (variant D) when enabled")
         if (type(self.cap_headroom) is not int or self.cap_headroom not in (0, 1)
                 or (self.variant == "V1" and self.cap_headroom)):
             raise ValueError("cap_headroom must be 0 or 1 and requires V2 when enabled")

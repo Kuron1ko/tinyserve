@@ -106,7 +106,7 @@ class RadixKV:
                  weighted=False, epsilon=1., emit=None, history=True,
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
                  reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False,
-                 history_batch_pages=1):
+                 history_batch_pages=1, l2_recency=False):
         self.transfers = PageTransfers(caches, copier=page_copier)
         self.page_bytes = self.transfers.page_bytes
         first = self.transfers.caches[0]
@@ -120,6 +120,7 @@ class RadixKV:
             raise ValueError("history_batch_pages must be a positive integer")
         self.history_batch_pages = history_batch_pages if role == "D" else 1
         self.role, self.history, self.weighted = role, history, weighted
+        self.l2_recency = l2_recency
         self.reuse_lookup_keys = reuse_lookup_keys
         self.reuse_evicted_pages = reuse_evicted_pages
         self._clock, self._emit, self.epsilon = clock, emit, epsilon
@@ -343,29 +344,35 @@ class RadixKV:
             history.observe(now, keys)
             req._v2_observed = (session, history.intervals)
 
-    def _score(self, node, now):
+    def _score(self, node, now, level=1):
         fallback = self.epsilon + max(0., now - node.used)
         if not self.weighted or not node.sessions:
             return fallback
         if len(node.sessions) == 1:
             history = self._sessions.get(next(iter(node.sessions)))
-            return fallback if history is None else history.score(now, self.epsilon, fallback)
-        return min((self._sessions[s].score(now, self.epsilon, fallback)
-                    for s in node.sessions if s in self._sessions), default=fallback)
+            score = fallback if history is None else history.score(now, self.epsilon, fallback)
+        else:
+            score = min((self._sessions[s].score(now, self.epsilon, fallback)
+                         for s in node.sessions if s in self._sessions), default=fallback)
+        # Protect recent L2 accesses after selecting the best session. Cold
+        # pages already use fallback, and measured zero reuse stays infinite.
+        if level == 2 and self.l2_recency and math.isfinite(score):
+            return min(score, fallback)
+        return score
 
-    def _victim(self, candidates):
+    def _victim(self, candidates, level=1):
         now = self._clock()
         if self.weighted:
             if isinstance(candidates, (set, list)) and len(candidates) == 1:
                 return next(iter(candidates))
-            return min(candidates, key=lambda n: (-self._score(n, now), n.used, n.key))
+            return min(candidates, key=lambda n: (-self._score(n, now, level), n.used, n.key))
         return min(candidates, key=lambda n: (n.used, n.key))
 
     def _evict(self, node, level, reason):
         if node not in self._leaves[level]:
             raise RuntimeError("Attempted to evict an ineligible Radix page")
         page = node.gpu
-        score = self._score(node, self._clock())
+        score = self._score(node, self._clock(), level)
         self._log("cache_evict", level=level, key=node.key, page=page,
                   version=node.replicas[level], reason=reason,
                   score=score if math.isfinite(score) else None, zero_reuse=math.isinf(score),
@@ -391,11 +398,11 @@ class RadixKV:
         if deficit > len(self._idle[2]):
             return None
         if deficit == 1 and self._leaves[2]:
-            return [self._victim(self._leaves[2])]
+            return [self._victim(self._leaves[2], level=2)]
         leaves = self._leaves[2].copy()
         removed, plan = set(), []
         while len(plan) < deficit and leaves:
-            node = self._victim(leaves)
+            node = self._victim(leaves, level=2)
             leaves.remove(node)
             removed.add(node)
             plan.append(node)
@@ -689,7 +696,7 @@ class RadixKV:
                 if not self._leaves[2]:
                     self._blocked_once(2, "no_reclaimable_host_leaf")
                     break
-                self._evict(self._victim(self._leaves[2]), 2, "watermark")
+                self._evict(self._victim(self._leaves[2], level=2), 2, "watermark")
                 self._blocked.pop(2, None)
             if self._host.used <= self.cpu.stop:
                 self._drain[2] = False

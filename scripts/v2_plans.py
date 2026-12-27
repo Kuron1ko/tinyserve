@@ -116,7 +116,19 @@ def optimization_plans(expansion, limited):
         ]
         return plan
 
+    def recency(port):
+        plan = staged(port, SEEDS, "C D")
+        labels = {"c": "control", "d": "off", "r": "on"}
+        plan["suites"] = [
+            dict(name=f"recency{seed}{labels[t]}", rate=30, seeds=[seed],
+                 variants=["C" if t == "c" else "D"], settings=dict(l2_recency=int(t == "r")))
+            for seed, order in enumerate(("cdr", "drc", "rcd", "crd", "dcr")) for t in order
+        ]
+        return plan
+
     return {
+        "recency01": recency(20101),
+        "recency23": dict(recency(20123), roots_file="artifacts/plans/revisit_holdout.roots"),
         "cap01": capped(19901, [0, 1, 2]),
         "cap23": capped(19923, [3, 4]),
         "stageChain01": staged(19701, [0, 1, 2], "A B0 B C D"),
