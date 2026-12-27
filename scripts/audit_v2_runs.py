@@ -17,6 +17,61 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+class ResidualAudit:
+    """Reconstruct the observable copy chain, independently of the allocator.
+
+    A matching trace cannot prove what bytes were in GPU memory. The fixed
+    batch model check covers that separately. This replay detects a missing
+    writeback/eviction, changed L2 replica, or a new private allocation.
+    """
+
+    def __init__(self, counts, errors):
+        self.counts, self.errors = counts, errors
+        self.enabled = False
+        self.host, self.mirrors, self.free = {}, {}, {}
+
+    def observe(self, event):
+        kind = event["kind"]
+        if kind == "config":
+            cfg = event["config"]
+            self.enabled = cfg.get("reuse_evicted_pages") == 1 and cfg["variant"] != "A"
+            return
+        if event.get("role") != "D" or not self.enabled:
+            if event.get("copy_elided"):
+                self.errors.append("Unexpected skip outside the enabled Decode pool")
+            return
+        page, key = event.get("page"), event.get("key")
+        if kind == "location" and event["level"] == 2:
+            if event["present"]:
+                self.host[key] = event["replica_version"]
+            elif self.host.pop(key, None) != event["replica_version"]:
+                self.errors.append("Stale CPU replica removal")
+        elif kind == "cache_ref" and event["action"] == "allocate":
+            self.free.pop(page, None)
+            self.mirrors.pop(page, None)
+        elif kind == "cache_evict" and event["level"] == 1:
+            pair = (key, self.host.get(key))
+            if self.mirrors.pop(page, None) == pair and key in self.host:
+                self.free[page] = (pair, event["time"])
+            else:
+                self.free.pop(page, None)
+        elif kind == "cache_move":
+            pair = (key, self.host.get(key))
+            prior, released = self.free.pop(page, (None, None))
+            if event.get("copy_elided"):
+                if (not page or prior != pair or key not in self.host or event["time"] < released
+                        or event["direction"] != "L2->L1" or event["bytes"] != 0
+                        or event.get("logical_bytes", 0) <= 0 or event["copy_submit_ms"] != 0):
+                    self.errors.append(f"Unverified original page reuse {page}")
+                    return
+                self.counts["verified_reuse_events"] += 1
+                self.counts["reuse_within_50ms"] += event["time"] - released <= .05
+            elif event["bytes"] <= 0 or event["bytes"] != event.get("logical_bytes", event["bytes"]):
+                self.errors.append("Invalid physical history transfer")
+                return
+            self.mirrors[page] = pair
+
+
 def audit_round(folder):
     rows = list(records(folder/"results.jsonl"))
     report = read(folder/"results.summary.json")
@@ -49,7 +104,9 @@ def audit_round(folder):
 
     outputs, sent, received = defaultdict(list), defaultdict(list), defaultdict(list)
     references, reservations, ids, commits = {}, {}, {}, Counter()
+    residual = ResidualAudit(summary, errors)
     for e in records(folder/"events.jsonl"):
+        residual.observe(e)
         kind, rid, role = e["kind"], e.get("rid"), e.get("role")
         if kind == "request":
             ids[e["client_id"]] = rid
