@@ -610,12 +610,33 @@ class V2Decode(CacheWorker, DecodeWorker):
         if target > kv.total:
             self.fail(rid, "context_too_large")
             return
+
+        def still_short(need):
+            return (kv.available == kv.num_free < need and not kv.pending
+                    and not self.inflight and not self.imports and not self.decision
+                    and not any(j["pending_copy"] is not None or j["phase"] == "receiving"
+                                for j in self.jobs.values()))
+
+        # admit() still chooses the recovery head on every step. A failed
+        # relock touched no LRU timestamps. Reuse only its page count, never
+        # the old physical IDs, while the shared prefix is still pinned.
+        refused = job.get("restore_refusal")
+        if refused is not None:
+            epoch, cursor, need = refused
+            if epoch == kv.admission_epoch and cursor == req.num_computed_tokens and still_short(need):
+                self.deferred_restore = (rid, need)
+                job["restore_retries_skipped"] = job.get("restore_retries_skipped", 0) + 1
+                return
+            del job["restore_refusal"]
         locked = kv.relock(req, req.num_computed_tokens)
         if not kv.ensure(req, target):
-            # This is the actual head chosen by admit, including its stall
-            # priority. Reuse relock's hit count without pinning a second time.
-            self.deferred_restore = (rid, target - locked)
+            need = target - locked
+            self.deferred_restore = (rid, need)
             kv.free_request(req, discard=False)
+            # Releasing the provisional pins changes the epoch and may expose
+            # idle pages. Capture the proof only after those releases.
+            if locked and self.cfg.variant in ("B", "C1", "C", "D") and still_short(need):
+                job["restore_refusal"] = (kv.admission_epoch, req.num_computed_tokens, need)
             return
         job["copy_start"] = time.monotonic()
         missing = job["snapshot"][locked:]
@@ -654,6 +675,7 @@ class V2Decode(CacheWorker, DecodeWorker):
         job.update(phase="active", needs_import_wait=True)
         self.event("recover", rid, source=source, tokens=job["recovery_tokens"],
                    bytes=ceil(job["recovery_tokens"]/self.block)*self.page_bytes,
+                   restore_retries_skipped=job.get("restore_retries_skipped", 0),
                    elapsed_ms=1000*(time.monotonic()-job["copy_start"]))
         self.stall("resume", rid)
         self.decoding.insert(0, rid)
