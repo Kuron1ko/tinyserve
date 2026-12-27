@@ -109,6 +109,7 @@ def observe(events, indices, floor, *, use_batches=False):
     q, gpu, host, refs = deque(), {}, {}, {}
     needs, wait, start, done = {}, {}, {}, {}
     held, releases, writes_before = {}, [], {}
+    before_grant, allocations = {}, Counter()
     writes = 0
     observations, staged = {}, set()
     check = Counter()
@@ -134,6 +135,22 @@ def observe(events, indices, floor, *, use_batches=False):
             idle = e["pages"]
         elif k == "cache_ref":
             page = e["page"]
+            if rid in wait and rid not in start:
+                # ensure() pins all new pages immediately before occupancy.
+                # Existing prefix pins, including the follower's, are in refs.
+                if not q or q[0] != rid or e["action"] != "allocate" or refs.get(page, 0):
+                    raise ValueError("Unexpected staged allocation")
+                if rid not in before_grant:
+                    upper = total - sum(n > 0 for n in refs.values())
+                    # Some unpinned non-idle pages may still be in flight.
+                    # Count all as free and allow unknown identities to be
+                    # reclaimable. Even this optimistic budget can be short.
+                    free_upper = upper - idle
+                    backed_upper = min(idle, backed_leaves(gpu, host, refs, physical, optimistic=True))
+                    if free_upper < 0:
+                        raise ValueError("Idle pages exceed unreferenced capacity")
+                    before_grant[rid] = upper, free_upper, backed_upper
+                allocations[rid] += 1
             refs[page] = refs.get(page, 0) + (-1 if e["action"] == "release" else 1)
             if refs[page] != e["refs"] or refs[page] < 0:
                 raise ValueError("Reference count mismatch")
@@ -152,6 +169,8 @@ def observe(events, indices, floor, *, use_batches=False):
         elif k == "occupancy" and e["reason"] == "promotion":
             if not q or q.popleft() != rid or needs[rid] != e["delta"]:
                 raise ValueError("Not an unmodified FIFO execution")
+            if rid in before_grant and allocations[rid] != needs[rid]:
+                raise ValueError("Incomplete promotion page trace")
             start[rid] = t
             writes_before[rid] = writes
         elif k == "state" and e["state"] == "done" and rid in indices:
@@ -208,6 +227,15 @@ def observe(events, indices, floor, *, use_batches=False):
     for a, o in observations.items():
         b, t = o.pop("other"), o.pop("time")
         residence = done[b] - start[b]
+        # If the follower still held its additional allocation at the original
+        # head grant, would the strict capacity test even be possible? This
+        # holds all other references fixed and ignores writeback/compute costs.
+        upper, free, backed = before_grant.get(a, (None, None, None))
+        combined = needs[a] + needs[b]
+        o.update(upper_before_head=upper, free_upper_before_head=free, backed_upper_before_head=backed,
+                 concurrent_margin_pages=None if upper is None else upper - combined - floor,
+                 concurrent_reclaim_min=None if upper is None else max(0, combined-free),
+                 concurrent_shortfall_min=None if upper is None else max(0, combined-free-backed))
         o.update(head_lead_ms=(wait[b]-wait[a])*1000, until_head_ms=(start[a]-t)*1000,
                  until_follower_ms=(start[b]-t)*1000, observed_residence_ms=residence*1000,
                  slack_ms=(start[a]-t-residence)*1000)
@@ -267,7 +295,11 @@ def report(roots, source):
                 batch_versions={v: stats(r) for v, r in batches.items()}, batch_runs=batches,
                 note="Metrics without cache I/O. Separately, decode batches outside estimated copy windows. "
                      "Free or provably backed leaves only. "
-                     "Slack reuses observed residence, not an estimate of actual latency savings.")
+                     "Slack reuses observed residence, not an estimate of actual latency savings. "
+                     "With all other pins fixed, concurrent_margin_pages must be strictly positive "
+                     "if the follower is still active. Concurrent reclaim and shortfall are minimum "
+                     "page deficits with free pages alone or with backed leaves included, respectively. "
+                     "Null indicates no allocation evidence.")
 
 
 if __name__ == "__main__":

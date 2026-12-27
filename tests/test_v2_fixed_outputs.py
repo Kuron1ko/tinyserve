@@ -3,12 +3,34 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from pd.agentic import encode, token_digest
-from scripts.check_v2_fixed_outputs import MODE, capture_modes, check_plan, mismatches, verify
+from scripts.check_v2_fixed_outputs import MODE, adjacent, capture_modes, check_plan, mismatches, verify
 
 
 class FixedOutputTests(unittest.TestCase):
+    def test_adjacent_pairs_follow_version_order_and_require_complete_coverage(self):
+        report = dict(plan_sha256="plan", rounds={"r": {"root": "p"}},
+                      pairs={"C->D": {"mismatches": {"r": ["row"]}},
+                             "B->C": {"mismatches": {"r": []}}})
+        pair = {k: dict(turns=[dict(digest="input")], decode=[[]], decode_qkv=1,
+                        expected_sha256=k) for k in ("off", "on")}
+        with patch("scripts.check_v2_fixed_outputs.fixed", return_value=report), \
+             patch("scripts.check_v2_fixed_outputs.next_attempt", side_effect=lambda p, _: (p, True)), \
+             patch("scripts.check_v2_fixed_outputs.mismatches", return_value=[pair]) as trace:
+            plan = adjacent([], None)
+            check_plan(plan)
+            self.assertEqual(plan["plan_sha256"], "plan")
+            self.assertEqual(set(plan["cases"]), {"r/C-D/0/off", "r/C-D/0/on"})
+            trace.assert_called_once_with([Path("p/r/s0/C"), Path("p/r/s0/D")])
+            trace.return_value = []
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                adjacent([], None)
+            pair["on"]["decode_qkv"] = 0
+            with self.assertRaisesRegex(ValueError, "decode_qkv"):
+                check_plan(plan)
+
     def test_qkv_switch_keeps_tiles_and_capture_storage(self):
         runner = SimpleNamespace(cfg=SimpleNamespace(decode_qkv=True, decode_tiles=False))
         def capture():

@@ -2,6 +2,8 @@
 
 Local: --switch reuse_evicted_pages --off old01 old23 --on new01 new23
        --source closed/results.jsonl --export-plan shapes.json
+Adjacent versions: --adjacent fixed01 fixed23 --source closed/results.jsonl
+                   --export-plan shapes.json
 GPU:   --plan shapes.json --model models/Qwen2.5-1.5B
        --workload artifacts/frozen/evaluation.jsonl --output report.json
 
@@ -21,6 +23,7 @@ if not __package__:
 from pd.agentic import token_digest
 from scripts import check_v2_trace_rows as rows
 from scripts.analyze_v2 import read_rows
+from scripts.compare_v2_fixed import build as fixed
 from scripts.compare_v2_fixed_io import DEFAULT, FIXED_SWITCHES, build
 from scripts.prepare_v2_rope_rows import TILES, _check_shape, save
 from scripts.run_v2_matrix import next_attempt, read
@@ -75,8 +78,29 @@ def collect(off, on, source, switch):
     return dict(mode=MODE, switch=switch, plan_sha256=audited["plan_sha256"], cases=cases)
 
 
+def adjacent(roots, source):
+    """Earlier version is off and later version is on, irrespective of execution order."""
+    report = fixed(roots, source)
+    cases = {}
+    for label, group in report["pairs"].items():
+        versions = label.split("->")
+        for name, spec in report["rounds"].items():
+            expected = group["mismatches"][name]
+            if not expected:
+                continue
+            base = Path(spec["root"]) / name / "s0"
+            folders = [next_attempt(base / v, True)[0] for v in versions]
+            exported = list(mismatches(folders))
+            if len(exported) != len(expected):
+                raise ValueError("Incomplete adjacent version mismatch export")
+            for i, pair in enumerate(exported):
+                for arm in ARMS:
+                    cases[f"{name}/{'-'.join(versions)}/{i}/{arm}"] = pair[arm]
+    return dict(mode=MODE, switch="fixed_versions", plan_sha256=report["plan_sha256"], cases=cases)
+
+
 def check_plan(plan):
-    if plan["mode"] != MODE or plan["switch"] not in (*FIXED_SWITCHES, "growth_preemption"):
+    if plan["mode"] != MODE or plan["switch"] not in (*FIXED_SWITCHES, "growth_preemption", "fixed_versions"):
         raise ValueError("Wrong generation mode or switch")
     cases = plan["cases"]
     for name, case in cases.items():
@@ -158,6 +182,7 @@ def main(argv=None):
     for arm in ARMS:
         p.add_argument("--" + arm, nargs=2, type=Path)
     p.add_argument("--source", type=Path)
+    p.add_argument("--adjacent", nargs=2, type=Path)
     p.add_argument("--plan", type=Path)
     p.add_argument("--model", type=Path, default=Path("models/Qwen2.5-1.5B"))
     p.add_argument("--workload", type=Path, default=Path("artifacts/frozen/evaluation.jsonl"))
@@ -167,9 +192,13 @@ def main(argv=None):
     args = p.parse_args(argv)
     parts = args.off, args.on, args.source, args.switch
     if args.plan:
-        if any(parts) or args.export_plan:
+        if any(parts) or args.adjacent or args.export_plan:
             p.error("--plan takes only the GPU replay options")
         plan = read(args.plan)
+    elif args.adjacent:
+        if not args.source or args.off or args.on or args.switch:
+            p.error("--adjacent requires --source and excludes --off, --on and --switch")
+        plan = adjacent(args.adjacent, args.source)
     else:
         if not all(parts):
             p.error("Require --off, --on, --source and --switch")

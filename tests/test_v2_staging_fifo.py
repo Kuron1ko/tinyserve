@@ -108,7 +108,33 @@ class StagingTraceTest(unittest.TestCase):
         self.assertEqual((candidate["head"], candidate["follower"], candidate["kind"]), (34, 52, "free"))
         self.assertEqual((candidate["head_pages"], candidate["follower_pages"]), (4, 3))
         self.assertEqual((candidate["until_head_ms"], candidate["slack_ms"]), (3000, 2000))
+        self.assertIsNone(candidate["concurrent_margin_pages"])
         self.assertEqual(stats({"round": run})["pairs"], {"34->52": 1})
+
+    def test_concurrent_capacity_charges_only_additional_pages(self):
+        def replay(extra, size=4):
+            sample = metrics(3)
+            sample["total_kv_blocks"] += extra
+            # Keep the sampled head blocked at six unreferenced pages.
+            owner = [event("cache_ref", 2.5, "owner", page=9+i, refs=1, action="allocate")
+                     for i in range(extra)]
+            release = [dict(e, time=4, refs=0, action="release") for e in owner]
+            sample["cache"]["kv_refs"] += extra
+            events = trace(*owner, sample, *release)
+            for i in range(size):
+                events.extend([event("cache_ref", 5.5, "head", page=1+i, refs=1, action="allocate"),
+                               event("cache_ref", 6.5, "head", page=1+i, refs=0, action="release")])
+            return observe(sorted(events, key=lambda e: e["time"]), INDICES, 2)["candidates"][0]
+
+        row = replay(2)
+        self.assertEqual(row["upper_before_head"], 9)
+        self.assertEqual(row["concurrent_margin_pages"], 0)  # 9 - 4 - 3 - 2
+        self.assertEqual((row["free_upper_before_head"], row["backed_upper_before_head"]), (6, 0))
+        self.assertEqual((row["concurrent_reclaim_min"], row["concurrent_shortfall_min"]), (1, 1))
+        self.assertEqual(replay(3)["concurrent_margin_pages"], 1)
+        self.assertEqual(replay(3)["concurrent_reclaim_min"], 0)
+        with self.assertRaisesRegex(ValueError, "Incomplete promotion"):
+            replay(3, size=3)
 
     def test_unknown_id_is_not_proof_and_unbacked_is_shortfall(self):
         for backed, status in ((True, "unproven"), (False, "shortfall")):
