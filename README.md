@@ -240,6 +240,17 @@ CUDA_VISIBLE_DEVICES=0 python scripts/check_v2_rope.py --rms \
   --output artifacts/rmscheck.json
 ```
 
+### 5.5 V2 的背压和历史页搬运对照
+
+两项对照可独立运行，服务默认值均保持不变。矩阵配置均放在 JSON 顶层，修改后重启服务。
+
+| 实验 | 启动参数 | 矩阵参数 | 测量方法 |
+|---|---|---|---|
+| P 提前恢复 | `--resume-kv-bytes 234881024` | `"resume_kv_bytes": 234881024` | [128 与 224 MiB 同卡对照](docs/V2_BACKPRESSURE.md)，暂停仍为超过 256 MiB |
+| 单页 KV 启动器复用 | `--kv-page-copy triton_cached` | `"kv_page_copy": "triton_cached"` | [提交开销与 V2.0 服务复测](docs/V2_PAGE_LAUNCH.md)，需 NVIDIA CUDA 和 Triton 3.2.0 |
+
+只改背压时保持 `--kv-page-copy triton`，只测搬运时保持默认的 128 MiB 恢复值。启用启动器复用后，两端的 `/metrics` 结果会包含 `launcher_hits`。
+
 ## 6. 常见问题
 
 | 现象 | 检查方式 |
