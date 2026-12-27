@@ -109,8 +109,10 @@ def compare(runs, times, a, b):
     })
 
 
-def build(roots, versions=None, suites=None, seeds=None):
-    result = {}
+def build(roots, versions=None, suites=None, seeds=None, *, merge_seeds=False):
+    result, grouped, align = {}, {}, {}
+    if merge_seeds and seeds:
+        raise ValueError("Use all seeds when merging disjoint matrices")
     for root in roots:
         config = read(root / "matrix.json")
         schedule = {(j["suite"], j["seed"], j["variant"]): j for j in jobs(config)}
@@ -118,20 +120,30 @@ def build(roots, versions=None, suites=None, seeds=None):
             name = suite["name"]
             if suites and name not in suites:
                 continue
-            if name in result:
+            if name in grouped and not merge_seeds:
                 raise ValueError(f"Duplicate suite {name}, report these matrices separately")
             order = versions or [v for v in DEFAULT if v in suite["variants"]] or suite["variants"]
             selected = seeds or suite.get("seeds", [0])
             if (len(set(order)) != len(order) or len(set(selected)) != len(selected)
                     or set(order) - set(suite["variants"]) or set(selected) - set(suite.get("seeds", [0]))):
                 raise ValueError(f"Unknown or repeated version or seed in {name}")
-            runs, times, align = {}, {}, {}
+            runs, times, sources, first_order = grouped.setdefault(name, ({}, {}, {}, order))
+            if first_order != order or runs.keys() & set(selected):
+                raise ValueError(f"Version order changed or duplicate seed in {name}")
+            if merge_seeds:
+                conditions = {k: v for k, v in {**config, **suite}.items()
+                              if k not in ("url", "suites", "variants", "seeds")}
+                if align.setdefault(("design", name), conditions) != conditions:
+                    raise ValueError(f"Workload design changed between roots for {name}")
             for seed in selected:
+                sources[seed] = str(root)
                 runs[seed], times[seed] = {}, {}
                 for v in order:
                     runs[seed][v], times[seed][v] = load(root, schedule[name, seed, v], align)
-            pairs = {f"{a}->{b}": compare(runs, times, a, b) for a, b in zip(order, order[1:])}
-            result[name] = dict(root=str(root), versions=order, runs=runs, pairs=pairs)
+    for name, (runs, times, sources, order) in grouped.items():
+        pairs = {f"{a}->{b}": compare(runs, times, a, b) for a, b in zip(order, order[1:])}
+        source = dict(roots_by_seed=sources) if merge_seeds else dict(root=next(iter(sources.values())))
+        result[name] = dict(**source, versions=order, runs=runs, pairs=pairs)
     if not result or set(suites or []) - result.keys():
         raise ValueError("Missing requested suite")
     return result
@@ -143,9 +155,11 @@ def main(argv=None):
     parser.add_argument("--versions", nargs="+", help="Ordered versions, default A B0 B C D when present")
     parser.add_argument("--suites", nargs="+")
     parser.add_argument("--seeds", nargs="+", type=int)
+    parser.add_argument("--merge-seeds", action="store_true",
+                        help="Pool disjoint seeds across roots. A pair must stay within one root.")
     parser.add_argument("--output", type=Path, help="JSON with per-seed measurements and paired changes")
     args = parser.parse_args(argv)
-    result = build(args.roots, args.versions, args.suites, args.seeds)
+    result = build(args.roots, args.versions, args.suites, args.seeds, merge_seeds=args.merge_seeds)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")

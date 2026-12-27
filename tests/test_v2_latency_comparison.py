@@ -67,6 +67,27 @@ class MatrixTests(unittest.TestCase):
         subset = build([self.root], ["B", "C1", "C"], ["gpu"], [0])
         self.assertEqual(list(subset["gpu"]["pairs"]), ["B->C1", "C1->C"])
 
+    def test_disjoint_seed_controls(self):
+        import json
+        from unittest.mock import patch
+        with self.assertRaisesRegex(ValueError, "duplicate seed"):
+            build([self.root, self.root], merge_seeds=True)
+        second = self.root / "other"
+        second.mkdir()
+        cfg = json.loads((self.root / "matrix.json").read_bytes())
+        cfg["suites"][0]["seeds"] = [1]
+        (second / "matrix.json").write_bytes(encode(cfg))
+        def fake_load(root, job, align):
+            return {"success_rate": 1., "output_tokens_per_s": 2., **latency([[.1,.2]])}, {"x": [.1,.2]}
+        with patch("scripts.compare_v2_latency.load", side_effect=fake_load):
+            data = build([self.root, second], merge_seeds=True)["gpu"]
+            self.assertEqual(data["roots_by_seed"], {0: str(self.root), 1: str(second)})
+            self.assertEqual(data["pairs"]["B->C"]["metrics"]["itl_mean_ms"]["n"], 2)
+            cfg["suites"][0]["rate"] = 8
+            (second / "matrix.json").write_bytes(encode(cfg))
+            with self.assertRaisesRegex(ValueError, "design"):
+                build([self.root, second], merge_seeds=True)
+
     def test_reject_changed_or_incomplete_runs(self):
         folder = self.folders["D"]
         for name, old, new in (

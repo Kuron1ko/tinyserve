@@ -35,15 +35,51 @@ def plans(model, frozen, slo):
     }
 
 
+def optimization_plans(expansion, limited):
+    """Isolate one runtime setting per pair, alternating order between seeds."""
+    def paired(name, variant, settings, **kwargs):
+        return [dict(name=f"{name}{seed}{'on' if flag else 'off'}", seeds=[seed],
+                     variants=[variant], rate=30, settings=settings(flag), **kwargs)
+                for seed in SEEDS for flag in (seed % 2, 1 - seed % 2)]
+
+    sizes = dict(gpu_pages_d=89, headroom_tokens=0, efloor_blocks=0)
+    def warm(port, seeds, order):
+        return dict(limited, url=f"http://127.0.0.1:{port}", save_token_ids=True,
+                    settings=dict(limited["settings"], history_warmup_pages=192),
+                    decode_execution="graph", attention_backend="triton_split_decode", cache_event_batch=1,
+                    suites=[dict(name="gpu", rate=30, seeds=seeds, variants=order.split())])
+
+    return {
+        "warm01": warm(8110, [0, 1, 2], "A B0 B C D"),
+        "warm23": warm(8111, [3, 4], "C D A B0 B"),
+        "wait01": dict(expansion, url="http://127.0.0.1:8110", save_token_ids=True,
+                       suites=paired("expand", "C", lambda f: dict(sizes, recovery_wait_weight=float(f)),
+                                     first_turn_only=True)),
+        "guard23": dict(expansion, url="http://127.0.0.1:8111", save_token_ids=True,
+                        suites=paired("protect", "C", lambda f: dict(
+                            sizes, recovery_wait_weight=1., recovery_slots=f), first_turn_only=True)),
+        "budget01": dict(limited, url="http://127.0.0.1:8110", save_token_ids=True,
+                         decode_execution="graph", attention_backend="triton_split_decode", cache_event_batch=1,
+                         suites=paired("budget", "B", lambda f: dict(prefetch_guard=f))),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="models/Qwen2.5-1.5B")
     parser.add_argument("--frozen", type=Path, default=Path("artifacts/frozen"))
     parser.add_argument("--slo", default="artifacts/lab/thresholds.json")
     parser.add_argument("--out", type=Path, default=Path("artifacts/plans"))
+    parser.add_argument("--optimization", action="store_true",
+                        help="Generate paired controls from existing expansion.json and limited.json")
     args = parser.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
-    for name, plan in plans(args.model, args.frozen, args.slo).items():
+    if args.optimization:
+        designs = optimization_plans(*(json.loads((args.out / file).read_bytes())
+                                       for file in ("expansion.json", "limited.json")))
+    else:
+        designs = plans(args.model, args.frozen, args.slo)
+    for name, plan in designs.items():
         path = args.out/(name+".json")
         if path.exists() and json.loads(path.read_bytes()) != plan:
             raise ValueError(f"Refusing to replace an existing design at {path}")
