@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from pd.agentic import encode, token_digest
 from scripts.check_v2_fixed_outputs import check_plan
-from scripts.export_v2_growth_outputs import collect
+from scripts.export_v2_growth_outputs import collect, main
 from scripts.v2_fixed_plans import FIXED_SWITCHES
 
 
@@ -43,7 +43,8 @@ class GrowthOutputTests(unittest.TestCase):
     def test_version_order_and_private_export(self):
         with patch("scripts.export_v2_growth_outputs.report", return_value=self.audit) as report:
             plan = collect([self.root], self.root, decode_tiles=True)
-            report.assert_called_once_with([self.root], self.root, decode_tiles=True, decode_qkv=False)
+            report.assert_called_once_with([self.root], self.root, decode_tiles=True, decode_qkv=False,
+                                           p_send_done_queue_size=None)
             with self.assertRaisesRegex(ValueError, "decode_qkv"):
                 collect([self.root], self.root, decode_tiles=True, decode_qkv=True)
         self.assertEqual(plan["switch"], "growth_preemption")
@@ -64,6 +65,14 @@ class GrowthOutputTests(unittest.TestCase):
             self.audit["groups"]["disjoint2"]["runs"]["growth02"]["output_mismatches"] = 2
             with self.assertRaisesRegex(ValueError, "per-round"):
                 collect([self.root], self.root, decode_tiles=True)
+
+    def test_receipt_capacity_reaches_growth_audit(self):
+        with patch("scripts.export_v2_growth_outputs.report", side_effect=ValueError("audit rejected")) as report:
+            with self.assertRaisesRegex(ValueError, "audit rejected"):
+                main(["01", "23", "--decode-tiles", "--decode-qkv", "--p-send-done-queue-size", "32",
+                      "--frozen", str(self.root), "--output", "unused.json"])
+            report.assert_called_once_with([Path("01"), Path("23")], self.root, decode_tiles=True, decode_qkv=True,
+                                           p_send_done_queue_size=32)
 
 
 if __name__ == "__main__":

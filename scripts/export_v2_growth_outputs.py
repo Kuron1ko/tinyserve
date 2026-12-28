@@ -23,8 +23,9 @@ from scripts.run_v2_matrix import next_attempt, read
 from scripts.v2_fixed_growth import report
 
 
-def collect(roots, frozen, *, decode_tiles=False, decode_qkv=False):
-    audit = report(roots, frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
+def collect(roots, frozen, *, decode_tiles=False, decode_qkv=False, p_send_done_queue_size=None):
+    audit = report(roots, frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv,
+                   p_send_done_queue_size=p_send_done_queue_size)
     groups = audit["groups"]
     cases = {}
     for root in roots:
@@ -63,9 +64,11 @@ def main(argv=None):
     p.add_argument("--frozen", type=Path, default=Path("artifacts/v2_remote/frozen"))
     p.add_argument("--decode-tiles", action="store_true")
     p.add_argument("--decode-qkv", action="store_true")
+    p.add_argument("--p-send-done-queue-size", type=int, choices=(2, 32))
     p.add_argument("--output", "--export-plan", type=Path, required=True)
     args = p.parse_args(argv)
-    plan = collect(args.roots, args.frozen, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv)
+    plan = collect(args.roots, args.frozen, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv,
+                   p_send_done_queue_size=args.p_send_done_queue_size)
     save(args.output, plan)
     print("pairs", len(plan["cases"]) // 2, "shapes", len(plan["cases"]))
 

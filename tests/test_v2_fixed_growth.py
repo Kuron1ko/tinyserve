@@ -1,14 +1,53 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from pd.agentic import encode
+from scripts import analyze_v2_growth_tail, v2_fixed_growth
 from scripts.compare_v2_growth import COUNTS
 from scripts.run_v2_matrix import check_launch_settings
 from scripts.v2_fixed_growth import check_run, design, jobs, summarize
 
 
 class FixedGrowthTests(unittest.TestCase):
+    def test_receipt_capacity_does_not_change_growth_or_poll_limit(self):
+        cohorts = [dict(name=str(i), first_turn_only=True, settings={"gpu_pages_d": 20+i}) for i in range(5)]
+        base = dict(settings={}, attention_backend="triton_split_decode", decode_execution="graph", fused_rope=1)
+        for suffix in ("01", "23"):
+            kwargs = dict(decode_tiles=True, decode_qkv=True)
+            old = design(base, cohorts, suffix, **kwargs)
+            self.assertNotIn("p_send_done_queue_size", old)
+            self.assertNotIn("p_send_done_batch", old)
+            for capacity in (2, 32):
+                matrix = design(base, cohorts, suffix, p_send_done_queue_size=capacity, **kwargs)
+                self.assertEqual(matrix, dict(old, p_send_done_queue_size=capacity))
+                self.assertEqual(list(jobs(old)), list(jobs(matrix)))
+                check_launch_settings(matrix, dict(matrix, p_send_done_batch=2))
+                for bad in (old, dict(matrix, p_send_done_queue_size=34-capacity),
+                            dict(matrix, p_send_done_batch=32)):
+                    with self.assertRaisesRegex(ValueError, "p_send_done"):
+                        check_launch_settings(matrix, bad)
+        for invalid in (True, 2., "32", 1, 4, 33):
+            with self.assertRaisesRegex(ValueError, "p_send_done_queue_size"):
+                design(base, cohorts, "01", p_send_done_queue_size=invalid)
+        with self.assertRaisesRegex(ValueError, "template"):
+            design(dict(base, p_send_done_batch=32), cohorts, "01", p_send_done_queue_size=32)
+
+    def test_growth_cli_capacity_forwarding(self):
+        flags = ["--decode-tiles", "--decode-qkv", "--p-send-done-queue-size", "32"]
+        options = dict(decode_tiles=True, decode_qkv=True, p_send_done_queue_size=32)
+        with patch("scripts.v2_fixed_growth.generate") as generate:
+            v2_fixed_growth.main(["plan", "--out", "plans", *flags])
+            generate.assert_called_once_with(Path("artifacts/frozen"), Path("plans"), **options)
+        for entry, target in ((v2_fixed_growth.main, "scripts.v2_fixed_growth.report"),
+                              (analyze_v2_growth_tail.main, "scripts.analyze_v2_growth_tail.report")):
+            args = ["report"] if entry is v2_fixed_growth.main else []
+            with patch(target, side_effect=ValueError("audit rejected")) as check:
+                with self.assertRaisesRegex(ValueError, "audit rejected"):
+                    entry([*args, "01", "23", "--output", "unused.json", *flags])
+                check.assert_called_once_with([Path("01"), Path("23")], Path("artifacts/frozen"), **options)
+
     def test_decode_tiles_launch_only(self):
         cohorts = [dict(name=str(i), first_turn_only=True, settings={"gpu_pages_d": 20+i})
                    for i in range(5)]

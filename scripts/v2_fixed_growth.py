@@ -3,6 +3,7 @@
 python scripts/v2_fixed_growth.py plan --out ../plans
 python scripts/v2_fixed_growth.py report ../out/fixedGrowth01 ../out/fixedGrowth23 --output growth.json
 Pass --decode-tiles to both commands for the page-aligned decode matrices.
+Pass --p-send-done-queue-size 32 to both to vary P receipt capacity only.
 
 All requests are first turns. Their root_arrival_s is exogenous, so there is
 no dependency clock to replace with a prior run's completion times.
@@ -26,7 +27,7 @@ from scripts.run_v2_matrix import client_args, jobs, read
 from scripts.v2_growth import plans as growth_plans
 
 
-def design(base, cohorts, suffix, *, decode_tiles=False, decode_qkv=False):
+def design(base, cohorts, suffix, *, decode_tiles=False, decode_qkv=False, p_send_done_queue_size=None):
     rounds = []
     for i in range(5):
         number = i + (1 if suffix == "01" else 6)
@@ -35,28 +36,37 @@ def design(base, cohorts, suffix, *, decode_tiles=False, decode_qkv=False):
             rounds.append(dict(s, name=f"growth{number:02d}_{s['name']}", variants=order, seeds=[0]))
     matrix = dict(base, url=f"http://127.0.0.1:215{suffix}", suites=rounds,
                   settings=dict(base["settings"], prefill_history_progress=1))
-    if base.get("decode_tiles", 0) or base.get("decode_qkv", 0):
+    if (base.get("decode_tiles", 0) or base.get("decode_qkv", 0)
+            or "p_send_done_queue_size" in base or "p_send_done_batch" in base):
         raise ValueError("Start with the original expansion template")
     if decode_tiles:
         matrix["decode_tiles"] = 1
     if decode_qkv:
         matrix["decode_qkv"] = 1
+    if p_send_done_queue_size is not None:
+        if type(p_send_done_queue_size) is not int or p_send_done_queue_size not in (2, 32):
+            raise ValueError("Expected p_send_done_queue_size=2 or 32")
+        # The unchanged poll limit (2) is checked against each reset by build().
+        matrix["p_send_done_queue_size"] = p_send_done_queue_size
     list(jobs(matrix))
     return matrix
 
 
-def plans(frozen, *, decode_tiles=False, decode_qkv=False):
+def plans(frozen, *, decode_tiles=False, decode_qkv=False, p_send_done_queue_size=None):
     files = growth_plans(frozen)
     a, b = [files[f"artifacts/plans/tilesGrowth{k}.json"] for k in ("01", "23")]
     cohorts = sorted(a["suites"] + b["suites"], key=lambda s: s["name"])
     if len(cohorts) != 5 or not all(s["first_turn_only"] for s in cohorts):
         raise ValueError("Expected five first-turn expansion groups")
     return ({Path(s["roots_file"]): files[s["roots_file"]] for s in cohorts},
-            {f"fixedGrowth{k}.json": design(a, cohorts, k, decode_tiles=decode_tiles, decode_qkv=decode_qkv) for k in ("01", "23")})
+            {f"fixedGrowth{k}.json": design(a, cohorts, k, decode_tiles=decode_tiles, decode_qkv=decode_qkv,
+                                            p_send_done_queue_size=p_send_done_queue_size)
+             for k in ("01", "23")})
 
 
-def generate(frozen, out, *, decode_tiles=False, decode_qkv=False):
-    roots, matrices = plans(frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
+def generate(frozen, out, *, decode_tiles=False, decode_qkv=False, p_send_done_queue_size=None):
+    roots, matrices = plans(frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv,
+                            p_send_done_queue_size=p_send_done_queue_size)
     for path, value in {**roots, **{out / k: v for k, v in matrices.items()}}.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
@@ -126,8 +136,9 @@ def summarize(rounds, names):
     return result
 
 
-def report(roots, frozen, *, decode_tiles=False, decode_qkv=False):
-    cohorts, designs = plans(frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv)
+def report(roots, frozen, *, decode_tiles=False, decode_qkv=False, p_send_done_queue_size=None):
+    cohorts, designs = plans(frozen, decode_tiles=decode_tiles, decode_qkv=decode_qkv,
+                             p_send_done_queue_size=p_send_done_queue_size)
     hashes = expected_plans(frozen, cohorts, designs["fixedGrowth01.json"])
     rounds, signatures, order = defaultdict(dict), {}, {}
     lags = {"B": [], "C": []}
@@ -175,6 +186,8 @@ def report(roots, frozen, *, decode_tiles=False, decode_qkv=False):
         result["decode_tiles"] = 1
     if decode_qkv:
         result["decode_qkv"] = 1
+    if p_send_done_queue_size is not None:
+        result.update(p_send_done_queue_size=p_send_done_queue_size, p_send_done_batch=2)
     return result
 
 
@@ -190,11 +203,15 @@ def main(argv=None):
         parser.add_argument("--frozen", type=Path, default=Path("artifacts/frozen"))
         parser.add_argument("--decode-tiles", action="store_true")
         parser.add_argument("--decode-qkv", action="store_true")
+        parser.add_argument("--p-send-done-queue-size", type=int, choices=(2, 32),
+                            help="P notification slots, with at most two receipts per poll")
     args = p.parse_args(argv)
+    options = dict(decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv,
+                   p_send_done_queue_size=args.p_send_done_queue_size)
     if args.command == "plan":
-        generate(args.frozen, args.out, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv)
+        generate(args.frozen, args.out, **options)
     else:
-        result = report(args.roots, args.frozen, decode_tiles=args.decode_tiles, decode_qkv=args.decode_qkv)
+        result = report(args.roots, args.frozen, **options)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
