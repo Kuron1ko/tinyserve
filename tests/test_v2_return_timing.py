@@ -70,14 +70,16 @@ class ReturnTimingTests(unittest.TestCase):
     def test_sum_pages_but_average_ttft(self):
         def pair(n):
             a = dict(ttft_ms=20, plan_pages=2, reusable_pages=2, saved_pages=1,
-                     hit_pages=1, forward_tokens=512)
+                     hit_pages=1, forward_tokens=512, slo_met=1)
             return {"C": a, "D": dict(a, ttft_ms=20+n*5, saved_pages=1+n, hit_pages=1+n,
-                                       forward_tokens=512-n*256)}
+                                       forward_tokens=512-n*256, slo_met=int(n <= 0))}
         groups = {"fixed01": {"requests": {2: pair(-1), 3: pair(1)}},
                   "fixed02": {"requests": {2: pair(-1), 3: pair(0)}}}
         stats = summarize(groups, [2, 3])
         self.assertEqual(stats["paired_requests"], 4)
         self.assertEqual(stats["saved_pages_delta"], -1)
+        self.assertEqual(stats["met_delta"], -1)
+        self.assertEqual(stats["most_slo_losses"][0]["index"], 3)
         self.assertEqual(stats["ttft_mean_delta_ms"], -1.25)
         self.assertEqual(stats["ttft_faster_rounds"], 1)
         self.assertEqual(stats["most_lost"][0]["index"], 2)

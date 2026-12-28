@@ -18,6 +18,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.analyze_v2 import _cache, read_rows
+from scripts.analyze_v2_return_metrics import outcomes
 from scripts.compare_v2_fixed import build as fixed
 from scripts.run_v2_matrix import next_attempt, read
 
@@ -124,20 +125,24 @@ def summarize(rounds, indices):
     for v in ("C", "D"):
         rows = [trial["requests"][i][v] for trial in rounds.values() for i in indices]
         totals[v] = {k: sum(r[k] for r in rows) for k in
-                     ("plan_pages", "reusable_pages", "saved_pages", "hit_pages", "forward_tokens")}
+                     ("plan_pages", "reusable_pages", "saved_pages", "hit_pages", "forward_tokens", "slo_met")}
         totals[v]["ttft_mean_ms"] = fmean(r["ttft_ms"] for r in rows)
     for name, trial in rounds.items():
         rows = [trial["requests"][i] for i in indices]
         a, b = (fmean(r[v]["ttft_ms"] for r in rows) for v in ("C", "D"))
         diffs.append(dict(round=name, saved_pages=sum(r["D"]["saved_pages"]-r["C"]["saved_pages"] for r in rows),
+                          met=sum(r["D"]["slo_met"]-r["C"]["slo_met"] for r in rows),
                           ttft_mean_ms=b-a, ttft_pct=100*(b/a-1) if a else None))
     for i in indices:
         rows = [r["requests"][i] for r in rounds.values()]
         by_index[i] = dict(index=i, saved_pages=sum(r["D"]["saved_pages"]-r["C"]["saved_pages"] for r in rows),
+                           met=sum(r["D"]["slo_met"]-r["C"]["slo_met"] for r in rows),
                            ttft_mean_ms=fmean(r["D"]["ttft_ms"]-r["C"]["ttft_ms"] for r in rows))
     ranked = sorted(by_index.values(), key=lambda r: (r["saved_pages"], r["index"]))
     rates = [r["ttft_pct"] for r in diffs if r["ttft_pct"] is not None]
+    losses = sorted((r for r in ranked if r["met"] < 0), key=lambda r: (r["met"], r["index"]))
     return dict(requests_per_round=len(indices), paired_requests=len(indices)*len(rounds), paired_rounds=len(diffs),
+                met_delta=totals["D"]["slo_met"]-totals["C"]["slo_met"], most_slo_losses=losses[:5],
                 totals=totals, saved_pages_delta=sum(x["saved_pages"] for x in diffs),
                 ttft_mean_delta_ms=fmean(x["ttft_mean_ms"] for x in diffs),
                 ttft_paired_pct=median(rates) if rates else None, ttft_faster_rounds=sum(x["ttft_mean_ms"]<0 for x in diffs),
@@ -161,11 +166,17 @@ def build(roots, source):
             if not ok or expected["d_preemptions"]:
                 raise ValueError("Expected completed trials without retraction")
             rows = list(read_rows(path/"results.jsonl"))
+            summary = read(path/"results.summary.json")
+            if common.setdefault("slo", summary["slo"]) != summary["slo"]:
+                raise ValueError("Different service targets")
+            outcomes(rows, summary)
             events = read_rows(path/"events.jsonl")
             cfg = next(events)["config"]
             block, eps = cfg["block_size"], cfg["revisit_epsilon"]
             timing = classify(rows, eps)
             obs, keys = credits(rows, list(events), block)
+            for row in rows:
+                obs[row["index"]]["slo_met"] = int(row["slo_met"])
             if (common.setdefault("timing", timing) != timing or common.setdefault("keys", keys) != keys
                     or common.setdefault("params", (block, eps)) != (block, eps)):
                 raise ValueError("Changed input keys, session, arrival or settings across paired trials")
