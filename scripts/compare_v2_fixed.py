@@ -204,6 +204,8 @@ def build(roots, source=None):
     common, runs, rounds, outputs, cards = {}, {}, {}, {}, set()
     for root in roots:
         matrix = read(root / "matrix.json")
+        if matrix.get("audit_prefill_choices"):
+            raise ValueError("Instrumented P eviction choices are not a latency comparison")
         devices = {read(p)["devices"] for p in (root / "servers").glob("*/command.json")}
         if len(devices) != 1 or not devices <= {"0,1", "2,3"}:
             raise ValueError(f"Ambiguous GPU pair in {root}")

@@ -23,6 +23,11 @@ def decode_mode(config):
     suites = config.get("suites", [])
     matrix_send_queue(config)
     diagnostic = config.get("audit_send_done", False)
+    choices = config.get("audit_prefill_choices", False)
+    if type(choices) is not bool or (choices and (
+            diagnostic or config.get("audit_lru_selection") or not suites or
+            any(set(s["variants"]) != {"C", "D"} for s in suites))):
+        raise ValueError("audit_prefill_choices requires an isolated C/D diagnostic")
     if (type(diagnostic) is not bool or (diagnostic and (config.get("audit_lru_selection")
             or any("V1" in s.get("variants", ()) for s in suites)))):
         raise ValueError("audit_send_done requires a standalone V2 diagnostic run")
@@ -88,6 +93,8 @@ def server(config, devices, variant, logdir):
     entry = "scripts/check_v2_lru.py" if config.get("audit_lru_selection") else "pd_server.py"
     if config.get("audit_send_done"):
         entry = "scripts/check_v2_send_done.py"
+    if config.get("audit_prefill_choices"):
+        entry = "scripts/check_v2_prefill_choices.py"
     cmd = [sys.executable, "-u", entry, "--devices", "0,1", "--host", url.hostname, "--port", str(url.port),
            "--model", config["model"], "--variant", variant, "--transport", "nccl",
            "--attention-backend", config.get("attention_backend", "triton"),
