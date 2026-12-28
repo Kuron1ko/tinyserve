@@ -16,7 +16,8 @@ if not __package__:
 
 from pd.agentic import token_digest
 from scripts.analyze_v2 import read_rows
-from scripts.check_v2_fixed_outputs import check_plan
+from scripts.check_v2_fixed_outputs import adjacent, check_plan
+from scripts.compare_v2_fixed import DEFAULT
 from scripts.check_v2_recheck_origins import extract
 from scripts.check_v2_trace_rows import PAGE
 from scripts.v2_fixed_plans import HISTORY_MASK, SEND_BATCH, SEND_QUEUE
@@ -136,28 +137,40 @@ def refine(folder, case):
     return dict(case, turns=turns, decode_sources=decode)
 
 
-def resolve(plan, report, roots):
+def resolve(plan, report, roots, *, source=None):
     check_plan(plan)
     switch = plan["switch"]
     names = report["unreproduced"]
-    if (switch not in (HISTORY_MASK, SEND_QUEUE, SEND_BATCH) or switch != report["switch"]
+    if (switch not in (HISTORY_MASK, SEND_QUEUE, SEND_BATCH, "fixed_versions") or switch != report["switch"]
             or plan["plan_sha256"] != report["plan_sha256"] or plan["mode"] != report["mode"]
             or not names or len(names) != len(set(names)) or not set(names) <= plan["cases"].keys()
             or report["shapes"] != len(plan["cases"]) or report["reproduced"]+len(names) != report["shapes"]):
         raise ValueError("Expected a matching verification with unresolved cases")
+    if switch == "fixed_versions":
+        # Exported batch rows are tuples in memory and arrays on disk.
+        if (not source or not roots.get("adjacent") or roots.get("off") or roots.get("on")
+                or json.loads(json.dumps(adjacent(roots["adjacent"], source), allow_nan=False)) != plan):
+            raise ValueError("Expected original adjacent roots, arrival source and paired plan")
+    elif source or roots.get("adjacent"):
+        raise ValueError("Only adjacent comparisons take an arrival source here")
     selected = {}
     for name in names:
         trial, version, _, side = name.split("/")
-        if not roots.get(side) or trial not in {f"fixed{i:02}" for i in range(1, 11)} or version not in (
-                "A", "B0", "B", "C", "D"):
-            raise ValueError(f"Expected fixed trials and --{side} roots")
-        folder, = [p for root in roots[side] if (p := root/trial/"s0"/version/"attempt_001").is_dir()]
+        arm = side
+        if switch == "fixed_versions":
+            arm = "adjacent"
+            if version not in {a+"-"+b for a, b in zip(DEFAULT, DEFAULT[1:])}:
+                raise ValueError("Invalid adjacent versions")
+            version = version.split("-")[int(side == "on")]
+        if not roots.get(arm) or trial not in {f"fixed{i:02}" for i in range(1, 11)} or version not in DEFAULT:
+            raise ValueError(f"Expected fixed trials and --{arm} roots")
+        folder, = [p for root in roots[arm] if (p := root/trial/"s0"/version/"attempt_001").is_dir()]
         cfg = json.loads((folder/"reset.json").read_bytes())["config"]
         expected = (32 if switch == SEND_BATCH or side == "on" else 2,
                     32 if switch == SEND_BATCH and side == "on" else 2)
         if (cfg["variant"] != version or cfg.get(HISTORY_MASK) or cfg.get("prefill_chunk_recheck")
                 or (switch == HISTORY_MASK and side != "off")
-                or (switch != HISTORY_MASK and (cfg.get(SEND_QUEUE), cfg.get(SEND_BATCH, 2)) != expected)):
+                or (switch in (SEND_QUEUE, SEND_BATCH) and (cfg.get(SEND_QUEUE), cfg.get(SEND_BATCH, 2)) != expected)):
             raise ValueError(f"Unexpected replay arm for {name}")
         peer = name.rsplit("/", 1)[0] + ("/on" if side == "off" else "/off")
         selected.setdefault(peer, plan["cases"][peer])
@@ -169,14 +182,15 @@ def resolve(plan, report, roots):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    for arm in ("off", "on"):
+    for arm in ("off", "on", "adjacent"):
         cli.add_argument("--"+arm, type=Path, nargs=2)
+    cli.add_argument("--source", type=Path, help="Original closed-loop results for --adjacent")
     for name in ("plan", "verification", "output"):
         cli.add_argument("--"+name, type=Path, required=True)
     args = cli.parse_args()
     plan = json.loads(args.plan.read_bytes())
     report = json.loads(args.verification.read_bytes())
-    refined = resolve(plan, report, dict(off=args.off, on=args.on))
+    refined = resolve(plan, report, dict(off=args.off, on=args.on, adjacent=args.adjacent), source=args.source)
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(refined, f, allow_nan=False)
 

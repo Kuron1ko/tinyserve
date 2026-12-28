@@ -18,6 +18,32 @@ def grant(rid, n=0):
 
 
 class OriginTests(unittest.TestCase):
+    @patch("scripts.refine_v2_prefill_sources.adjacent")
+    @patch("scripts.refine_v2_prefill_sources.refine", side_effect=lambda p, c: dict(c, writer=p.parents[0].name))
+    def test_adjacent_version_uses_pair_label_even_when_order_reversed(self, mock_refine, export):
+        with TemporaryDirectory() as temp:
+            roots = {"adjacent": [Path(temp)/"01", Path(temp)/"23"]}
+            cases = {}
+            for version, side in (("B", "on"), ("B0", "off")):
+                folder = roots["adjacent"][1]/"fixed09"/"s0"/version/"attempt_001"
+                folder.mkdir(parents=True)
+                (folder/"reset.json").write_text(json.dumps(dict(config=dict(variant=version))))
+                cases["fixed09/B0-B/0/"+side] = dict(turns=[dict(digest="x")], decode=[], expected_sha256=side)
+            common = dict(mode=MODE, plan_sha256="plan", switch="fixed_versions")
+            plan = dict(common, cases=cases)
+            report = dict(common, shapes=2, reproduced=0, unreproduced=list(cases))
+            export.return_value = plan
+            src = Path(temp)/"source"
+            result = resolve(plan, report, roots, source=src)["cases"]
+            self.assertEqual([result[k]["writer"] for k in cases], ["B", "B0"])
+            export.assert_called_once_with(roots["adjacent"], src)
+            with self.assertRaisesRegex(ValueError, "adjacent roots"):
+                resolve(plan, report, roots)
+            export.return_value = dict(plan, cases={})
+            with self.assertRaisesRegex(ValueError, "adjacent roots"):
+                resolve(plan, report, roots, source=src)
+            self.assertEqual(mock_refine.call_count, 2)
+
     @patch("scripts.refine_v2_prefill_sources.refine", side_effect=lambda p, c: dict(c, refined=True))
     def test_two_unresolved_arms_do_not_overwrite_one_another(self, mock_refine):
         with TemporaryDirectory() as temp:
