@@ -80,6 +80,8 @@ def matrix_fused_kernels(config):
             raise ValueError("history_scatter4 requires four-page history batches and Triton page copies")
     if flags["prefill_tiles"] and config.get("attention_backend", "triton") not in ("triton", "triton_split_decode"):
         raise ValueError("prefill_tiles requires Triton paged attention")
+    if flags["prefill_history_mask"] and not flags["prefill_tiles"]:
+        raise ValueError("prefill_history_mask requires prefill_tiles")
     if flags["decode_tiles"] and config.get("attention_backend") != "triton_split_decode":
         raise ValueError("decode_tiles requires triton_split_decode")
     if flags["decode_qkv"] and (config.get("decode_execution") != "graph" or

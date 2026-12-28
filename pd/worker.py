@@ -35,6 +35,7 @@ def make_engine(cfg, role):
                          max_num_seqs=cfg.max_num_seqs, fused_rope=bool(cfg.fused_rope),
                          fused_rms=bool(cfg.fused_rms),
                          prefill_tiles=role == "P" and bool(cfg.prefill_tiles),
+                         prefill_history_mask=role == "P" and bool(cfg.prefill_history_mask),
                          decode_tiles=role == "D" and bool(cfg.decode_tiles),
                          decode_qkv=role == "D" and bool(cfg.decode_qkv),
                          max_num_batched_tokens=cfg.max_batched_tokens,

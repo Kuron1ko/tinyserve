@@ -72,6 +72,19 @@ class FixedPlansTests(unittest.TestCase):
             plans(override, source, history_batch_pages=4)
 
     @patch("builtins.print")
+    def test_history_mask_changes_only_p_kernel(self, _):
+        source = self.source.as_posix()
+        control = plans(self.design, source, decode_tiles=True, decode_qkv=True)
+        main(self.args + ["--decode-tiles", "--decode-qkv", "--prefill-history-mask"])
+        for name, before in control.items():
+            after = read(self.out / name)
+            self.assertEqual(after, dict(before, prefill_history_mask=1))
+            self.assertEqual(list(jobs(before)), list(jobs(after)))
+        for change in (dict(prefill_tiles=0), dict(prefill_history_mask=1)):
+            with self.assertRaisesRegex(ValueError, "prefill_history_mask"):
+                plans(dict(self.design, **change), source, prefill_history_mask=True)
+
+    @patch("builtins.print")
     def test_qkv_launch_composes_with_tiles_and_io(self, _):
         source = self.source.as_posix()
         flag = "prefill_history_progress"

@@ -21,6 +21,11 @@ class FixedOutputTests(unittest.TestCase):
              patch("scripts.check_v2_fixed_outputs.mismatches", return_value=[pair]) as trace:
             plan = adjacent([], None)
             check_plan(plan)
+            pair["on"]["prefill_history_mask"] = 1
+            with self.assertRaisesRegex(ValueError, "prefill_history_mask"):
+                check_plan(plan)
+            check_plan(dict(plan, switch="prefill_history_mask"))
+            pair["on"]["prefill_history_mask"] = 0
             self.assertEqual(plan["plan_sha256"], "plan")
             self.assertEqual(set(plan["cases"]), {"r/C-D/0/off", "r/C-D/0/on"})
             trace.assert_called_once_with([Path("p/r/s0/C"), Path("p/r/s0/D")])

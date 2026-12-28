@@ -27,7 +27,7 @@ from scripts.compare_v2_fixed import build as fixed
 from scripts.compare_v2_fixed_io import DEFAULT, FIXED_SWITCHES, build
 from scripts.prepare_v2_rope_rows import TILES, _check_shape, save
 from scripts.run_v2_matrix import next_attempt, read
-from scripts.v2_fixed_plans import DECODE_SWITCHES
+from scripts.v2_fixed_plans import DECODE_SWITCHES, HISTORY_MASK
 
 ARMS = ("off", "on")
 MODE = "packed_prefill+prefill_tiles+fused_rope+fused_rms"
@@ -57,7 +57,7 @@ def mismatches(folders):
                 raise ValueError("Ambiguous trace row")
             cfg = read(folder / "reset.json")["config"]
             pair[arm] = dict(case, expected_sha256=token_digest(tokens[:steps+1]),
-                             **{k: cfg.get(k, 0) for k in DECODE_SWITCHES})
+                             **{k: cfg.get(k, 0) for k in (*DECODE_SWITCHES, HISTORY_MASK)})
         yield pair
 
 
@@ -106,7 +106,7 @@ def check_plan(plan):
     for name, case in cases.items():
         base, arm = name.rsplit("/", 1)
         peer = cases.get(base + ("/on" if arm == "off" else "/off"))
-        for key in DECODE_SWITCHES:
+        for key in (*DECODE_SWITCHES, HISTORY_MASK):
             flag = case.get(key, 0)
             expected = int(arm == "on") if plan["switch"] == key else (peer or {}).get(key, 0)
             if type(flag) is not int or flag not in (0, 1) or flag != expected:
@@ -165,6 +165,7 @@ def verify(plan, model, workload):
         graphs = capture_modes(runner, cases)
         for name, case in cases.items():
             runner.graphs = graphs.get(decode_mode(case), {})
+            runner.cfg.prefill_history_mask = bool(case.get(HISTORY_MASK, 0))
             before = runner.decode_graph_replays
             result = rows.replay(runner, inputs, case, "prefill", prefill_tiles=True)
             if runner.decode_graph_replays - before != len(case["decode"]):

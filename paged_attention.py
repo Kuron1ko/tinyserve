@@ -106,10 +106,15 @@ def _paged_prefill(Q, K, V, O, QSL, CUK, BT,
                    BTS: tl.constexpr, H: tl.constexpr, GROUP: tl.constexpr,
                    D: tl.constexpr, PAGE: tl.constexpr, SCALE: tl.constexpr,
                    BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-                   PAGE_ALIGNED: tl.constexpr = False):
+                   PAGE_ALIGNED: tl.constexpr = False, HISTORY_MASK: tl.constexpr = False):
     tile, req, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     begin = tl.load(QSL + req)
     q_len = tl.load(QSL + req + 1) - begin
+    if HISTORY_MASK:
+        # Visit adjacent GQA heads of a query tile together. Reindex each
+        # request separately so ragged batches need no new launch metadata.
+        pid = tile + tl.num_programs(0) * head
+        tile, head = pid // H, pid % H
     kv_len = tl.load(CUK + req + 1) - tl.load(CUK + req)
     if tile * BM < q_len:
         rows = tile * BM + tl.arange(0, BM)
@@ -123,7 +128,39 @@ def _paged_prefill(Q, K, V, O, QSL, CUK, BT,
         acc = tl.full((BM, BD), 0, tl.float32)
         maximum = tl.full((BM,), -float("inf"), tl.float32)
         denom = tl.full((BM,), 0, tl.float32)
-        for start in range(0, end, BN):
+        if HISTORY_MASK:
+            tl.static_assert(PAGE_ALIGNED)
+            tl.static_assert(PAGE % BN == 0)
+            tl.static_assert(BD == D)
+            # All keys before this boundary precede even the first query in
+            # the tile. Keep the original BN order and carry the same online
+            # softmax state into the causal tail, including unaligned suffixes.
+            split = ((kv_len - q_len + tile * BM) // BN) * BN
+            next_page = tl.load(BT + req * BTS)
+            for start in range(0, split, BN):
+                block = next_page
+                # The last lookahead is at split, before kv_len for any
+                # active tile, including a one-row suffix.
+                next_page = tl.load(BT + req * BTS + (start + BN) // PAGE)
+                offset = start % PAGE + tl.arange(0, BN)
+                k = tl.load(K + block * KP + offset[None, :] * KT + kv_head * KH + dim[:, None])
+                # Removing tl.where lets the compiler fuse scale and max
+                # subtraction. Round the product as in the masked path.
+                scale = tl.full((1, 1), SCALE * 1.4426950408889634, tl.float32)
+                score = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+                                                  args=[tl.dot(q, k), scale], dtype=tl.float32,
+                                                  is_pure=True, pack=1)
+                new_max = tl.maximum(maximum, tl.max(score, 1))
+                alpha = tl.exp2(maximum - new_max)
+                weight = tl.exp2(score - new_max[:, None])
+                v = tl.load(V + block * VP + offset[:, None] * VT + kv_head * VH + dim[None, :])
+                acc = acc * alpha[:, None] + tl.dot(weight.to(q.dtype), v)
+                denom = denom * alpha + tl.sum(weight, 1)
+                maximum = new_max
+        else:
+            split = 0
+        # The causal tail has only one or two blocks on the fast path.
+        for start in tl.range(split, end, BN, num_stages=1 if HISTORY_MASK else (2 if PAGE_ALIGNED else 3)):
             pos = start + tl.arange(0, BN)
             valid = pos < kv_len
             if PAGE_ALIGNED:
@@ -208,7 +245,8 @@ def paged_attention(q, k_cache, v_cache, meta, scale, *, split_decode=False, spl
     elif (getattr(meta, "prefill_tiles", False) and meta.max_query_len >= 256
           and d == 128 and q.dtype == torch.bfloat16 and k_cache.shape[1] % 64 == 0):
         _paged_prefill[(triton.cdiv(meta.max_query_len, 32), meta.num_seqs, h)](
-            *args, BM=32, BN=64, PAGE_ALIGNED=True, num_warps=4, num_stages=2)
+            *args, BM=32, BN=64, PAGE_ALIGNED=True,
+            HISTORY_MASK=bool(getattr(meta, "prefill_history_mask", False)), num_warps=4, num_stages=2)
     else:
         _paged_prefill[(triton.cdiv(meta.max_query_len, 16), meta.num_seqs, h)](
             *args, BM=16, BN=64, num_warps=4)
@@ -216,7 +254,7 @@ def paged_attention(q, k_cache, v_cache, meta, scale, *, split_decode=False, spl
 
 
 def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False, prefill_tiles=False,
-           decode_tiles=False):
+           decode_tiles=False, prefill_history_mask=False):
     """Compile both paths before accepting requests, using the read-only null page."""
     from types import SimpleNamespace
     q = torch.zeros((2, query_heads, k_cache.shape[-1]), dtype=k_cache.dtype, device=k_cache.device)
@@ -230,6 +268,7 @@ def warmup(k_cache, v_cache, query_heads, table_width, *, split_decode=False, pr
         # the device-side query length still limits writes to two rows.
         meta.max_query_len = 256
         meta.prefill_tiles = True
+        meta.prefill_history_mask = prefill_history_mask
         paged_attention(q, k_cache, v_cache, meta, q.shape[-1] ** -0.5)
     meta.query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
     meta.max_query_len = 1

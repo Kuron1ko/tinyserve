@@ -72,6 +72,7 @@ class Config:
     prefill_tiles: bool = False
     decode_tiles: bool = False
     decode_qkv: bool = False
+    prefill_history_mask: bool = False
 
 
     def __post_init__(self):
@@ -93,6 +94,9 @@ class Config:
             self.block_size = 256 if self.attention_backend != "torch" else 16
         if self.decode_tiles and (self.attention_backend != "triton_split_decode" or self.block_size % 64):
             raise ValueError("decode_tiles requires triton_split_decode with pages aligned to 64 tokens")
+        if self.prefill_history_mask and (not self.prefill_tiles or self.block_size % 64
+                or self.attention_backend not in ("triton", "triton_split_decode")):
+            raise ValueError("prefill_history_mask requires prefill_tiles, Triton and 64-aligned pages")
 
         if self.decode_qkv and (not self.fused_rope or not self.use_cuda_graphs or
                                 self.attention_backend != "triton_split_decode" or self.dtype != torch.bfloat16):
@@ -764,6 +768,7 @@ class AttnMetadata:
     prefill_tiles: bool = False
     decode_tiles: bool = False
     decode_qkv: bool = False
+    prefill_history_mask: bool = False
 
 def torch_ref_attention(
         q,         # [T ]
@@ -1318,6 +1323,7 @@ class ModelRunner:
             warmup(cache[0], cache[1], self.H, self.max_blocks_per_seq,
                    split_decode=self.cfg.attention_backend == "triton_split_decode",
                    prefill_tiles=getattr(self.cfg, "prefill_tiles", False),
+                   prefill_history_mask=getattr(self.cfg, "prefill_history_mask", False),
                    decode_tiles=getattr(self.cfg, "decode_tiles", False))
         
         return num_blocks
@@ -1441,6 +1447,7 @@ class ModelRunner:
             max_seq,
             qsl, seq_lens,                                  # host copies for torch_ref
             prefill_tiles=getattr(self.cfg, "prefill_tiles", False),
+            prefill_history_mask=getattr(self.cfg, "prefill_history_mask", False),
             decode_tiles=getattr(self.cfg, "decode_tiles", False),
         )
         return T, meta, logit_rows

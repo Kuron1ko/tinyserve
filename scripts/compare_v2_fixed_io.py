@@ -147,8 +147,11 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     if switch not in FIXED_SWITCHES:
         raise ValueError("Unexpected implementation switch")
     # Controls recorded before these options existed used their disabled paths.
-    for name in ("prefill_history_progress", "decode_tiles", "decode_qkv", "reuse_staged_prefix", HISTORY_SCATTER):
+    for name in ("prefill_history_progress", "decode_tiles", "decode_qkv", "reuse_staged_prefix",
+                 "prefill_history_mask", HISTORY_SCATTER):
         cfg.setdefault(name, 0)
+    if (switch == "prefill_history_mask" or cfg["prefill_history_mask"]) and cfg.get("prefill_tiles") != 1:
+        raise ValueError("prefill_history_mask requires wide tiles on both sides")
     pages = cfg.setdefault(HISTORY_PAGES, 1)
     if type(pages) is not int or pages < 1:
         raise ValueError("Invalid history_batch_pages in reset configuration")

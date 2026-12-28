@@ -18,13 +18,14 @@ from scripts.run_v2_matrix import jobs, read
 
 IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
 DECODE_SWITCHES = ("decode_tiles", "decode_qkv")
+HISTORY_MASK = "prefill_history_mask"
 HISTORY_PAGES = "history_batch_pages"
 HISTORY_SCATTER = "history_scatter4"
-FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, "reuse_staged_prefix", HISTORY_PAGES, HISTORY_SCATTER)
+FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, HISTORY_MASK, "reuse_staged_prefix", HISTORY_PAGES, HISTORY_SCATTER)
 
 
 def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_qkv=False,
-          reuse_staged_prefix=False, history_batch_pages=1, history_scatter4=False):
+          reuse_staged_prefix=False, history_batch_pages=1, history_scatter4=False, prefill_history_mask=False):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -32,7 +33,8 @@ def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_
             or 0 not in suites[0]["seeds"] or "fixed_arrivals" in suites[0]):
         raise ValueError("Expected the original five-version GPU matrix on port 21301 with seed 0")
     suite = suites[0]
-    for name, enabled in (("decode_tiles", decode_tiles), ("decode_qkv", decode_qkv)):
+    for name, enabled in (("decode_tiles", decode_tiles), ("decode_qkv", decode_qkv),
+                          (HISTORY_MASK, prefill_history_mask)):
         if enabled:
             if matrix.get(name, 0):
                 raise ValueError(f"Start from a control matrix with {name} disabled")
@@ -95,6 +97,8 @@ def main(argv=None):
     parser.add_argument("--io-switch", choices=IO_SWITCHES, help="Enable one implementation switch for all rounds")
     parser.add_argument("--decode-tiles", action="store_true", help="Capture page-aligned split Decode on D")
     parser.add_argument("--decode-qkv", action="store_true", help="Pack Qwen2 QKV in 2/4-row D graphs")
+    parser.add_argument("--prefill-history-mask", action="store_true",
+                        help="Skip masks on fully visible tiles with prefill_tiles enabled")
     parser.add_argument("--history-batch-pages", type=int, choices=(1, 4), default=1,
                         help="Maximum number of D history pages per transfer task")
     parser.add_argument("--history-scatter4", action="store_true",
@@ -105,6 +109,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles,
                     decode_qkv=args.decode_qkv, reuse_staged_prefix=args.reuse_staged_prefix,
+                    prefill_history_mask=args.prefill_history_mask,
                     history_batch_pages=args.history_batch_pages, history_scatter4=args.history_scatter4)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}

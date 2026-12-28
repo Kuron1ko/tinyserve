@@ -4,7 +4,8 @@ import math
 
 COST_POLICIES = ("fifo_cost", "fifo_wait_cost")
 PREFILL_POLICIES = ("mixed", "fifo", "adaptive", "fifo_slack", *COST_POLICIES)
-KERNEL_FLAGS = ("fused_rope", "fused_rms", "prefill_tiles", "decode_tiles", "decode_qkv", "history_scatter4")
+KERNEL_FLAGS = ("fused_rope", "fused_rms", "prefill_tiles", "decode_tiles", "decode_qkv", "history_scatter4",
+                "prefill_history_mask")
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class PDConfig:
     fused_rope: int = 0  # Graph capture-time choice on both workers
     l2_lru: int = 0  # V2.3 only, retain weighted L1 and use leaf LRU on L2
     prefill_tiles: int = 0  # P only, fixed at launch
+    prefill_history_mask: int = 0  # P only, skip masks on fully visible history tiles
     fused_rms: int = 0  # Fixed at launch on both workers, like fused_rope
     decode_tiles: int = 0  # D only, fixed before graph capture
     decode_qkv: int = 0  # D only, Qwen2 graphs with 2 or 4 rows
@@ -131,6 +133,8 @@ class PDConfig:
             raise ValueError("history_scatter4 requires four-page history batches and Triton page copies")
         if self.prefill_tiles and self.attention_backend not in ("triton", "triton_split_decode"):
             raise ValueError("prefill_tiles requires Triton paged attention")
+        if self.prefill_history_mask and (not self.prefill_tiles or self.block_size % 64):
+            raise ValueError("prefill_history_mask requires prefill_tiles and 64-aligned pages")
         if self.decode_tiles and (self.attention_backend != "triton_split_decode" or self.block_size % 64):
             raise ValueError("decode_tiles requires triton_split_decode with pages aligned to 64 tokens")
         if self.decode_qkv and (self.decode_execution != "graph" or

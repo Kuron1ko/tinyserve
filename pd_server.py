@@ -210,6 +210,7 @@ def build_parser(description=__doc__):
                         default=defaults.reuse_staged_prefix,
                         help="Reuse a validated D prefix for staged KV (B/C/D, default: 0)")
     tile_help = {"prefill_tiles": "Use wider Triton prefill tiles on P for long queries (default: 0)",
+                 "prefill_history_mask": "Skip masks on fully visible P history tiles (requires prefill_tiles)",
                  "decode_tiles": "Use page-aligned split Decode on D, fixed at launch (default: 0)",
                  "history_scatter4": "Scatter each full four-page D history upload in one launch (default: 0)",
                  "decode_qkv": "Pack Qwen2 QKV for 2/4-row D graphs with fused RoPE (default: 0)"}

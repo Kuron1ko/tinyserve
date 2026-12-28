@@ -13,6 +13,26 @@ from scripts.v2_plans import optimization_plans, plans
 class PrefillTileOptions(unittest.TestCase):
     @patch("pd.worker.Engine")
     @patch("pd_server.torch.cuda.device_count", return_value=2)
+    def test_history_mask_only_for_p_wide_tiles(self, count, engine):
+        parser = build_parser()
+        args = ["--model", "q", "--variant", "D", "--prefill-tiles", "1"]
+        self.assertEqual(parser.parse_args(args).prefill_history_mask, 0)
+        cfg = config_from_args(parser, parser.parse_args(args + ["--prefill-history-mask", "1"]))
+        for role in ("P", "D"):
+            make_engine(cfg, role)
+            self.assertIs(engine.call_args.args[0].prefill_history_mask, role == "P")
+        for invalid in (dict(prefill_tiles=0), dict(prefill_history_mask=2),
+                        dict(prefill_history_mask=True), dict(block_size=32)):
+            with self.assertRaisesRegex(ValueError, "prefill_history_mask"):
+                PDConfig("q", **dict(dict(variant="D", prefill_tiles=1, prefill_history_mask=1), **invalid))
+        for config in (dict(prefill_history_mask=1), dict(settings=dict(prefill_history_mask=1))):
+            with self.assertRaisesRegex(ValueError, "prefill_history_mask"):
+                matrix_fused_kernels(config)
+        with self.assertRaisesRegex(ValueError, "prefill_history_mask"):
+            check_fused_kernels(dict(prefill_tiles=1, prefill_history_mask=1), dict(prefill_tiles=1))
+
+    @patch("pd.worker.Engine")
+    @patch("pd_server.torch.cuda.device_count", return_value=2)
     def test_qkv_d_only_with_or_without_tiles(self, count, engine):
         parser = build_parser()
         base = ["--model", "q", "--variant", "B0", "--attention-backend", "triton_split_decode",
