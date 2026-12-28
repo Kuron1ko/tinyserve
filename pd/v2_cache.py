@@ -93,6 +93,9 @@ class _Lease:
     scheduled: int = 0
     last_forward: object | None = None  # P only, also covers reads of a reused prefix
     lookup_limit: int | None = None    # whole pages allowed by an explicit lookup bound
+    # An independently computed duplicate can outlive both published replicas.
+    # Preserve the time of its own completed publication, not its later adoption.
+    private_used: dict[int, float] | None = None
 
 
 @dataclass(eq=False)
@@ -1040,6 +1043,14 @@ class RadixKV:
                     # canonical entry while waiting. The local copy is valid.
                     if self._owner[page] is not None:
                         raise RuntimeError("Physical KV page has two Radix owners")
+                    if i < start:
+                        # Earlier canonical pages are pinned for this lease.
+                        # Only a private duplicate can become canonical here.
+                        if not lease.private_used or i not in lease.private_used:
+                            raise RuntimeError("Missing history for a newly canonical private page")
+                        node.used = max(node.used, lease.private_used.pop(i))
+                        if lease.session:
+                            node.sessions.add(lease.session)
                     # A recomputed prefix need not be byte-identical to L2.
                     node.copy_stamp = None
                     self._owner[page] = node
@@ -1050,6 +1061,10 @@ class RadixKV:
                     node.used = now
                     if lease.session:
                         node.sessions.add(lease.session)
+                    if node.gpu != page:
+                        if lease.private_used is None:
+                            lease.private_used = {}
+                        lease.private_used[i] = now
                 parent = node
             lease.published = count
 
@@ -1085,8 +1100,12 @@ class RadixKV:
             req._v2_lease = None
             if keep_pages:
                 count = min(keep_pages, lease.published)
+                private = lease.private_used
+                if private:
+                    private = {i: used for i, used in private.items() if i < count}
                 req._v2_lease = _Lease(session=lease.session, keys=lease.keys[:keep_pages],
-                                       published=count, scheduled=count, last_forward=lease.last_forward)
+                                       published=count, scheduled=count, last_forward=lease.last_forward,
+                                       private_used=private)
             elif lease.session and not discard and lease.published:
                 history = self._sessions[lease.session]
                 if getattr(req, "_v2_observed", None) == (lease.session, history.intervals):
