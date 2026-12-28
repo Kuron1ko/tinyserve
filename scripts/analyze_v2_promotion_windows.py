@@ -2,9 +2,12 @@
 
 python scripts/analyze_v2_promotion_windows.py --roots fixedVisit01 fixedVisit23 --output windows.json
 
-Only the same L2 generation still present at allocation can count. Each chunk
-starts a fresh contiguous check because earlier chunks actually ran. This is
-an opportunity count on the recorded schedule, not a simulated latency gain.
+Only the same L2 generation still present at allocation can count. The original
+whole_chunks metric checks each chunk independently. The strict_*_upper fields
+count only uninterrupted whole chunks starting immediately after admission
+hits. Once an original chunk needs computation, no later one can qualify.
+These bounds use the recorded schedule. Unobserved locks, in-flight transfers
+and changed timing can prevent reuse. Neither bound measures hits or latency.
 The OUTCOMES partition candidates (page occurrences). Watermark means no
 slot before the strict high threshold. Drain means an active drain was
 observed, uncertain means the trace cannot prove it stopped. First_chunk,
@@ -63,6 +66,15 @@ def window(suffix, chunk_pages, host, gpu, incoming, slots, drain, first):
     if result["promotable"] == chunk_pages:
         result.update(whole_chunks=1, whole_chunk_pages=chunk_pages)
     return result
+
+
+def account_window(row, offset, result):
+    """Advance the strict prefix only when this entire chunk abuts its end."""
+    row.update(result)
+    if result["whole_chunks"] and offset == row["strict_chunk_pages_upper"]:
+        row["strict_chunks_upper"] += 1
+        row["strict_chunk_pages_upper"] += result["whole_chunk_pages"]
+        row["strict_requests_upper"] = 1
 
 
 class Pool:
@@ -184,7 +196,7 @@ def replay(events, entries, results, cfg):
         requests[r["request_id"]] = Counter(
             dict.fromkeys(OUTCOMES, 0), eligible=req["total"], confirmed=req["confirmed"],
             candidates=0, first_chunk=0, first_suffix=0, whole_chunks=0, whole_chunk_pages=0,
-            prefill_tokens=0)
+            strict_chunks_upper=0, strict_chunk_pages_upper=0, strict_requests_upper=0, prefill_tokens=0)
     for e in events:
         rid = e.get("rid")
         if e["kind"] == "cache_lookup":
@@ -223,8 +235,9 @@ def replay(events, entries, results, cfg):
                     slots, drain = pool.before_alloc(p, e["time"])
                     size = chunks.get((rid, j))
                     if size and j - hit < len(suffix[rid]):
-                        row.update(window(suffix[rid][j-hit:], size, pool.host, pool.gpu,
-                                          pool.pending.values(), slots, drain, j == hit))
+                        data = window(suffix[rid][j-hit:], size, pool.host, pool.gpu,
+                                      pool.pending.values(), slots, drain, j == hit)
+                        account_window(row, j - hit, data)
                 key = pins[rid][p] = keys[j] if j < len(keys) else None
             pool.ref(e, key)
     if any(pins.values()) or pool.pending or any(pool.moves.values()):
@@ -281,6 +294,8 @@ def build(roots, versions=("C", "D")):
             report[group][version] = dict(
                 plan_sha256=plan, block_size=block, totals=total,
                 promotable_prefill_pct=100 * total["promotable"] * block / total["prefill_tokens"],
+                strict_prefill_pct_upper=100 * total["strict_chunk_pages_upper"] * block / total["prefill_tokens"],
+                note="Recorded schedule only. Hidden locks, pending copies and changed timing can prevent reuse.",
                 rounds=rounds, requests=dict(sorted(by_request.items())), candidates_by_round=candidates)
     return report
 
@@ -296,7 +311,8 @@ def main(argv=None):
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     for group, versions in report.items():
         for version, data in versions.items():
-            print(group, version, f'{data["promotable_prefill_pct"]:.3f}%', json.dumps(data["totals"]))
+            print(group, version, f'per-page={data["promotable_prefill_pct"]:.3f}%',
+                  f'strict-upper={data["strict_prefill_pct_upper"]:.3f}%', json.dumps(data["totals"]))
 
 
 if __name__ == "__main__":

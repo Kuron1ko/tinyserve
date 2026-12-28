@@ -1,6 +1,7 @@
+from collections import Counter
 import unittest
 
-from scripts.analyze_v2_promotion_windows import OUTCOMES, Pool, replay, window
+from scripts.analyze_v2_promotion_windows import OUTCOMES, Pool, account_window, replay, window
 from tests.test_v2_prefix_gap import location, lookup, request
 
 
@@ -12,6 +13,29 @@ def ref(p, action="allocate", version=1):
 
 
 class PromotionWindowsTests(unittest.TestCase):
+    def test_strict_upper_never_restarts_after_a_gap(self):
+        host = dict(a=1, b=2, c=3, d=4, e=5)
+        suffix = list(host.items())
+        row = Counter()
+        for offset, size, slots in [(0, 1, 5), (1, 1, 2), (2, 2, 1), (4, 1, 1)]:
+            account_window(row, offset, window(suffix[offset:], size, host, {}, (), slots, None, not offset))
+        self.assertEqual((row["promotable"], row["whole_chunks"], row["whole_chunk_pages"]), (4, 3, 3))
+        self.assertEqual((row["strict_chunks_upper"], row["strict_chunk_pages_upper"],
+                          row["strict_requests_upper"]), (2, 2, 1))
+
+    def test_ineligible_first_chunk_blocks_even_a_complete_later_chunk(self):
+        host = dict(a=1, b=2, c=3)
+        suffix = list(host.items())
+        for gpu, incoming, slots, drain in [({"b": 2}, (), 3, None), ({}, {"b"}, 3, None),
+                                             ({}, (), 1, None), ({}, (), 3, "uncertain"), ({}, (), 3, "drain")]:
+            with self.subTest(gpu=gpu, incoming=incoming, slots=slots, drain=drain):
+                row = Counter()
+                account_window(row, 0, window(suffix, 2, host, gpu, incoming, slots, drain, True))
+                account_window(row, 2, window(suffix[2:], 1, host, {}, (), 3, None, False))
+                self.assertEqual(row["whole_chunks"], 1)
+                self.assertEqual((row["strict_chunks_upper"], row["strict_chunk_pages_upper"],
+                                  row["strict_requests_upper"]), (0, 0, 0))
+
     def test_skip_replaced_in_flight_and_discontinuous_copies(self):
         host = dict(a=1, b=2, c=3, d=4, e=5)
         suffix = list(host.items())
@@ -107,6 +131,7 @@ class PromotionWindowsTests(unittest.TestCase):
         row = replay(events, entries, results, CFG)[1]
         self.assertEqual((row["eligible"], row["confirmed"], row["candidates"]), (2, 1, 1))
         self.assertEqual((row["lost_replica"], row["promotable"]), (1, 0))
+        self.assertEqual(row["strict_chunk_pages_upper"], 0)
         with self.assertRaisesRegex(ValueError, "Unfinished"):
             replay([e for e in events if e.get("action") != "release" or e["rid"] != "1"],
                    entries, results, CFG)
