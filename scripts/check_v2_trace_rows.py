@@ -72,7 +72,7 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
     # A first turn can reuse a page produced by a different session.
     # Track that page's original allocation, not merely a matching digest.
     owners, origins, allocated = {}, defaultdict(list), Counter()
-    tags = (b'"prefill_step"', b'"decode_batch"', b'"cache_lookup"')
+    tags = (b'"prefill_step"', b'"decode_batch"', b'"cache_lookup"', b'"prefill_reuse"')
     if shared_source:
         tags += (b'"cache_ref"',)
     with (directory / "events.jsonl").open("rb", buffering=1024 * 1024) as stream:
@@ -93,6 +93,11 @@ def trace(directory, prefix, turn, steps, *, shared_source=False, substitute_pre
                     origins[rid].append(owners.get(key))
             elif e["kind"] == "cache_lookup":
                 hits[rid, e["role"]] = e["l1_pages"] + e["l2_pages"]
+            elif e["kind"] == "prefill_reuse":
+                if (hits[rid, "P"] * PAGE != e["start"] or e["tokens"] <= 0
+                        or e["tokens"] % PAGE):
+                    raise ValueError("Invalid P recheck extent")
+                hits[rid, "P"] += e["tokens"] // PAGE
             elif e["kind"] == "prefill_step":
                 batches[e["start_s"]].append((rid, e["start"], e["tokens"]))
             elif e["kind"] == "decode_batch" and len(decode) < steps:

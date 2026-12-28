@@ -14,7 +14,7 @@ if not __package__:
 from pd.agentic import token_digest
 from scripts.analyze_v2 import _stalls, distribution, read_rows
 from scripts.compare_v2_latency import METRICS, aggregate, build, latency
-from scripts.run_v2_matrix import read
+from scripts.run_v2_matrix import read, shared_settings
 
 
 COUNTS = ("preemptions", "writeback_pages", "pauses", "preempted_requests",
@@ -32,7 +32,7 @@ def replay(root, run, name, signatures):
     if (run["requests"] != run["succeeded"] or next(records, {}).get("config") != config
             or ids != {r["client_id"]: r["prompt_tokens"] for r in plan["entries"]}):
         raise ValueError(f"Incomplete or inconsistent trial in {folder}")
-    signature = (summary["workload"], summary["slo"], {k: v for k, v in config.items() if k != "variant"},
+    signature = (summary["workload"], summary["slo"], shared_settings(config, signatures, name),
                  sorted((r["client_id"], r["input_sha256"], r["prompt_tokens"], r["requested_output_tokens"])
                         for r in rows))
     if signatures.setdefault(name, signature) != signature:

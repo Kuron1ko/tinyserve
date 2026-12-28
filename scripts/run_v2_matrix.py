@@ -17,6 +17,9 @@ from pd.agentic import digest, encode
 from pd.config import KERNEL_FLAGS, PDConfig
 
 
+CHUNK_RECHECK = "prefill_chunk_recheck"
+
+
 def read(path):
     return json.loads(Path(path).read_bytes())
 
@@ -129,13 +132,13 @@ def matrix_page_copy(config):
 
 def check_launch_settings(config, effective, reset=None):
     check_fused_kernels(config, effective)
-    # Staged-prefix reuse is resettable. Older servers and matrices omit
-    # this field entirely. An unrequested enabled state invalidates a control.
+    # Older servers omit these resettable options. Never accept an enabled
+    # state in a control, including A in a recheck-enabled matrix.
     if reset is not None:
-        key = "reuse_staged_prefix"
-        actual = effective.get(key, 0)
-        if type(actual) is not int or actual != reset.get(key, 0):
-            raise ValueError(f"Server {key} differs from the requested reset")
+        for key in ("reuse_staged_prefix", CHUNK_RECHECK):
+            actual = effective.get(key, 0)
+            if type(actual) is not int or actual != reset.get(key, 0):
+                raise ValueError(f"Server {key} differs from the requested reset")
     if "kv_page_copy" in config and matrix_page_copy(config) != effective.get("kv_page_copy"):
         raise ValueError("Server kv_page_copy differs from matrix. Restart with the selected mode.")
     # Earlier matrices may target an independently launched service.
@@ -157,6 +160,18 @@ def check_fused_rope(config, effective):
                         {"fused_rope": effective.get("fused_rope", 0)})
 
 
+def shared_settings(config, signatures, group):
+    """For cross-version audits compare the reset flag among layered versions only."""
+    settings = {k: v for k, v in config.items() if k != "variant"}
+    enabled = settings.pop(CHUNK_RECHECK, 0)
+    if config["variant"] == "A":
+        if enabled:
+            raise ValueError(f"A must always disable {CHUNK_RECHECK}")
+    elif signatures.setdefault((CHUNK_RECHECK, group), enabled) != enabled:
+        raise ValueError(f"Changed {CHUNK_RECHECK} across layered versions")
+    return settings
+
+
 def jobs(config):
     matrix_fused_kernels(config)
     matrix_resume_bytes(config)
@@ -164,13 +179,13 @@ def jobs(config):
     seen = set()
     overlap = matrix_overlap(config)
     history_pages = matrix_history_pages(config)
-    key = "reuse_staged_prefix"
-    if key in config or any(key in s for s in config["suites"]):
-        raise ValueError(f"Put {key} under settings or suite.settings")
-    for options in (config, *config["suites"]):
-        flag = options.get("settings", {}).get(key, 0)
-        if type(flag) is not int or flag not in (0, 1):
-            raise ValueError(f"{key} must be 0 or 1")
+    for key in ("reuse_staged_prefix", CHUNK_RECHECK):
+        for options in (config, *config["suites"]):
+            if key in options:
+                raise ValueError(f"Put {key} under settings or suite.settings")
+            flag = options.get("settings", {}).get(key, 0)
+            if type(flag) is not int or flag not in (0, 1):
+                raise ValueError(f"{key} must be 0 or 1")
     for suite in config["suites"]:
         name = suite["name"]
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) or name in seen:
@@ -199,8 +214,10 @@ def jobs(config):
         for position, seed in enumerate(seeds):
             start = position % len(variants)
             for variant in variants[start:] + variants[:start]:
-                yield dict(suite=name, seed=seed, variant=variant,
-                           reset={"variant": variant, **settings}, options=suite)
+                reset = {"variant": variant, **settings}
+                if variant == "A" and CHUNK_RECHECK in settings:
+                    reset[CHUNK_RECHECK] = 0
+                yield dict(suite=name, seed=seed, variant=variant, reset=reset, options=suite)
     if not seen:
         raise ValueError("Expected one or more suites")
 

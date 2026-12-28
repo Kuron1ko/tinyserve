@@ -49,6 +49,7 @@ def controller(variant, cls=V2Decode, *, cpu_pages=50):
         worker.page_copier = None
     else:
         worker.pending = {}
+        worker.rechecks = {}
         worker.paused = False
     return worker
 

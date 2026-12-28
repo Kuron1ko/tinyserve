@@ -11,6 +11,7 @@ counts just the uncached prompt tokens. d2h_bytes and h2d_bytes are staging
 copies, excluding history traffic. cpu_pages counts newly reserved host pages.
 history_batch_pages compares 1 vs 4 with legacy scatter. history_scatter4
 compares legacy vs fused scatter at a fixed four pages per history task.
+For prefill_chunk_recheck, A is an A/A control with the flag off in both arms.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -25,7 +26,7 @@ from scripts.analyze_v2 import read_rows
 from scripts.analyze_v2_prefetch import Prefetch
 from scripts.compare_v2_fixed import CORE, DEFAULT, build as fixed
 from scripts.compare_v2_latency import aggregate
-from scripts.run_v2_matrix import next_attempt, read
+from scripts.run_v2_matrix import CHUNK_RECHECK, next_attempt, read
 from scripts.v2_fixed_plans import FIXED_SWITCHES, HISTORY_PAGES, HISTORY_SCATTER
 
 
@@ -148,7 +149,7 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
         raise ValueError("Unexpected implementation switch")
     # Controls recorded before these options existed used their disabled paths.
     for name in ("prefill_history_progress", "decode_tiles", "decode_qkv", "reuse_staged_prefix",
-                 "prefill_history_mask", HISTORY_SCATTER):
+                 "prefill_history_mask", HISTORY_SCATTER, CHUNK_RECHECK):
         cfg.setdefault(name, 0)
     if (switch == "prefill_history_mask" or cfg["prefill_history_mask"]) and cfg.get("prefill_tiles") != 1:
         raise ValueError("prefill_history_mask requires wide tiles on both sides")
@@ -168,6 +169,8 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     elision = cfg.get("reuse_evicted_pages", 0)
     flag = cfg.pop(switch, None)
     arms = (1, 4) if switch == HISTORY_PAGES else (0, 1)
+    if switch == CHUNK_RECHECK and cfg["variant"] == "A":
+        arms = (0, 0)
     if type(flag) is not int or flag != arms[enabled]:
         raise ValueError(f"Expected {switch}={arms[0]} off and {arms[1]} on")
     summary = read(folder / "results.summary.json")
@@ -222,6 +225,9 @@ def build(off, on, source, switch="reuse_evicted_pages"):
             metrics[k] = stat
         versions[v] = dict(metrics=metrics, greedy=dict(greedy[v]),
                            history=dict(off=totals(counts[v][0]), on=totals(counts[v][1])))
+        if switch == CHUNK_RECHECK:
+            versions[v]["effective_switch"] = dict(off=0, on=int(v != "A"))
+            versions[v]["comparison"] = "A/A" if v == "A" else "off/on"
         if switch == STAGING:
             staged = {side: {k: n for (kind, k), n in subtotal.items() if kind == "staging"}
                       for side, subtotal in zip(("off", "on"), counts[v])}

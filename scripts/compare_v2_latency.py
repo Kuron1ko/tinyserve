@@ -20,7 +20,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pd.agentic_metrics import quantiles
-from scripts.run_v2_matrix import check_launch_settings, check_run, jobs, location, next_attempt, read
+from scripts.run_v2_matrix import check_launch_settings, check_run, jobs, location, next_attempt, read, shared_settings
 
 
 DEFAULT = ("A", "B0", "B", "C", "D")
@@ -53,7 +53,7 @@ def load(root, job, align):
     reset = read(folder / "reset.json")
     cfg = reset["config"]
     check_launch_settings(read(root / "matrix.json"), cfg, job["reset"])
-    settings = {k: v for k, v in cfg.items() if k != "variant"}
+    settings = shared_settings(cfg, align, job["suite"])
     if (any(state[k] != v for k, v in job.items()) or reset["status"] != "ok"
             or any(cfg[k] != v for k, v in job["reset"].items())
             or align.setdefault(("settings", job["suite"]), settings) != settings):

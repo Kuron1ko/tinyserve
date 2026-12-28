@@ -426,6 +426,16 @@ def _cache(events, clients, results):
             hits[rid] = keys, block, matched, prior, reusable
             local.update(keys[:len(levels)])
             known.update(keys[:len(levels)])
+        elif kind == "prefill_reuse":
+            keys, block, matched, prior, reusable = hits[rid]
+            stop = matched + e["tokens"]
+            if e["start"] != matched or stop <= matched or stop % block or stop >= row["prompt_tokens"]:
+                raise ValueError(f"Invalid P reuse span for {rid}")
+            l2 += e["tokens"]
+            saved += min(stop, reusable) - min(matched, reusable)
+            local.update(keys[matched//block:stop//block])
+            known.update(keys[matched//block:stop//block])
+            hits[rid] = keys, block, stop, prior, reusable
         elif kind == "prefill_step":
             if e.get("recovery"):
                 recovery_tokens += e["tokens"]

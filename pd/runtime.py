@@ -162,7 +162,8 @@ class PDRuntime:
                    "decision_budget_ms", "revisit_epsilon", "recovery_wait_weight",
                    "history_warmup_pages", "reuse_staging_refusal", "async_history", "retain_warm_pages",
                    "reuse_evicted_pages", "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom",
-                   "l2_recency", "l2_lru", "prefill_history_progress", "reuse_staged_prefix"}
+                   "l2_recency", "l2_lru", "prefill_history_progress", "prefill_chunk_recheck",
+                   "reuse_staged_prefix"}
         if (not self.config.experiment_reset or self.config.variant == "V1"
                 or not isinstance(changes, dict) or set(changes)-allowed or changes.get("variant") == "V1"):
             raise ValueError("Reset only supports V2 policy changes")
@@ -171,6 +172,9 @@ class PDRuntime:
             if type(v) is not t and not (t is float and type(v) is int):
                 raise ValueError(f"Wrong parameter type for {k}")
             changes[k] = t(v)
+        if changes.get("variant") == "A":
+            # A has no layered P history, even on a server launched with rechecks.
+            changes.setdefault("prefill_chunk_recheck", 0)
         cfg = replace(self.base_config, **changes)
         if self.resetting or self.streams or self.fatal:
             raise RuntimeError("Server busy or unhealthy")

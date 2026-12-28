@@ -84,6 +84,15 @@ class _Session:
 
 
 @dataclass
+class _ChunkRecheck:
+    # No extra pins at lookup. The original node identity and publication
+    # generation must both survive until the request actually needs the page.
+    sources: dict[int, tuple[_Node, int]]
+    prefix: list[tuple[int, int]]   # retained physical pages and generations
+    active: bool = False           # lease.waiting holds the in-flight suffix
+
+
+@dataclass
 class _Lease:
     session: str = ""
     keys: list = field(default_factory=list)
@@ -96,6 +105,7 @@ class _Lease:
     # An independently computed duplicate can outlive both published replicas.
     # Preserve the time of its own completed publication, not its later adoption.
     private_used: dict[int, float] | None = None
+    recheck: _ChunkRecheck | None = None
 
 
 @dataclass(eq=False)
@@ -125,7 +135,7 @@ class RadixKV:
                  ssd_high=.95, ssd_low=.8, clock=time.monotonic, page_copier=None,
                  reuse_lookup_keys=False, retain_warm_pages=False, reuse_evicted_pages=False,
                  history_batch_pages=1, l2_recency=False, l2_lru=False, prefill_history_progress=False,
-                 history_scatter4=False):
+                 history_scatter4=False, prefill_chunk_recheck=False):
         self.transfers = PageTransfers(caches, copier=page_copier, scatter4=history_scatter4)
         if history_scatter4 and (role != "D" or not history or history_batch_pages != 4
                                  or not self.transfers.scatter4):
@@ -145,6 +155,9 @@ class RadixKV:
         if prefill_history_progress and (role != "P" or not history):
             raise ValueError("Prefill history progress requires a layered P cache")
         self.prefill_history_progress = prefill_history_progress
+        if type(prefill_chunk_recheck) is not bool or prefill_chunk_recheck and (role != "P" or not history):
+            raise ValueError("Prefill chunk recheck requires a layered P cache and a boolean flag")
+        self.prefill_chunk_recheck = prefill_chunk_recheck
         if type(l2_lru) is not bool:
             raise ValueError("l2_lru must be a boolean")
         if l2_lru and l2_recency:
@@ -320,7 +333,7 @@ class RadixKV:
             self._refresh(node)
         self._refresh(node.parent)
 
-    def _pin(self, req, page, action):
+    def _pin(self, req, page, action, *, recheck=False):
         if action == "release":
             if not self.ref_cnt[page]:
                 raise RuntimeError("Releasing an unowned page")
@@ -329,7 +342,7 @@ class RadixKV:
             self.ref_cnt[page] += 1
         self._lease_epoch += 1
         self._log("cache_ref", rid=req.request_id, page=page, version=self.versions[page],
-                  refs=self.ref_cnt[page], action=action)
+                  refs=self.ref_cnt[page], action=action, **({"recheck": True} if recheck else {}))
         self._refresh(self._owner[page])
 
     def _take(self):
@@ -857,11 +870,104 @@ class RadixKV:
                 # Crossing the high watermark would immediately start eviction.
                 # Outstanding promotions already hold physical destination pages.
                 if not self._can_promote(reserved):
+                    if self.prefill_chunk_recheck and reason == "demand":
+                        self._remember_recheck(req, node, count)
                     break
                 self._move(node, out=False, reason=reason, batch=batch)
             yield node, 2
         if batch:
             self._flush_moves(batch, out=False, reason=reason)
+
+    def _remember_recheck(self, req, node, count):
+        lease = req._v2_lease
+        start, sources = len(lease.waiting), {}
+        parent = node.parent
+        for i, tokens in enumerate(self._pieces(req, start, count), start):
+            parent = parent.children.get(tokens)
+            if (parent is None or parent.gpu or parent.moving or parent.host is None
+                    or parent.pins or 2 not in parent.replicas):
+                break
+            sources[i] = (parent, parent.replicas[2])
+        if sources:
+            lease.recheck = _ChunkRecheck(sources, [(p, self.versions[p]) for p in lease.waiting])
+
+    def _same_prefix_page(self, node, page, expected):
+        # Equal tokens alone cannot prove equal KV after recomputation with
+        # different batch shapes. Only accept the original retained allocation.
+        return (expected == (page, self.versions[page]) and node.gpu == page
+                and self._owner[page] is node and self.ref_cnt[page] and node.moving != "in")
+
+    def try_recheck(self, req, start, tokens):
+        """Submit the entire non-final chunk or leave the normal forward untouched.
+
+        True reserves hidden references. The caller polls normally, then calls
+        finish_recheck before advancing the scheduler or exporting these pages.
+        """
+        lease = getattr(req, "_v2_lease", None)
+        b = self.block_size
+        if (not self.prefill_chunk_recheck or lease is None or lease.recheck is None
+                or lease.waiting is not None or start != req.num_computed_tokens
+                or start < 0 or start % b or tokens <= 0 or tokens % b
+                or start + tokens >= req.prompt_len):
+            return False
+        check = lease.recheck
+        begin, size = start // b, tokens // b
+        if (not (begin == len(req.block_ids) == len(check.prefix) == lease.scheduled == lease.published)
+                or begin + size - 1 not in check.sources or not self._can_promote(size - 1)):
+            return False
+        node, pages = self._root, []
+        for i, piece in enumerate(self._pieces(req, 0, begin + size)):
+            node = node.children.get(piece)
+            if node is None:
+                return False
+            if i < begin:
+                if not self._same_prefix_page(node, req.block_ids[i], check.prefix[i]):
+                    return False
+            elif (check.sources.get(i) != (node, node.replicas.get(2)) or node.host is None
+                  or node.gpu or node.moving or node.pins):
+                return False
+            else:
+                pages.append(node)
+
+        # The worker owns all metadata. No poll or eviction occurs between
+        # the all-page preflight above and reserving these destinations.
+        lease.waiting = []
+        try:
+            for node in pages:
+                self._move(node, out=False, reason="chunk_recheck")
+                lease.waiting.append(node.gpu)
+                self._pin(req, node.gpu, "hit", recheck=True)
+        except Exception:
+            # Published or submitted copies remain independently I/O fenced.
+            for page in lease.waiting:
+                self._pin(req, page, "release")
+            lease.waiting = None
+            raise
+        check.active = True
+        return True
+
+    def finish_recheck(self, req):
+        """Commit a ready chunk once, preserving the original lookup counters."""
+        lease = getattr(req, "_v2_lease", None)
+        if lease is None or lease.recheck is None or not lease.recheck.active:
+            return False
+        check = lease.recheck
+        if any(self._owner[p].moving == "in" for p in lease.waiting):
+            return False
+        now = self._clock()
+        for page in lease.waiting:
+            node = self._owner[page]
+            node.used = now
+            if lease.session:
+                node.sessions.add(lease.session)
+            check.prefix.append((page, self.versions[page]))
+        req.block_ids.extend(lease.waiting)
+        lease.waiting = None
+        check.active = False
+        lease.scheduled = lease.published = len(req.block_ids)
+        if len(req.block_ids) not in check.sources:
+            lease.recheck = None
+        return True
 
     def acquire(self, req, session="", now=None, limit=None, *, provisional=False, arrived_at=None):
         """Lock a continuous immutable prefix. None means poll and retry.
@@ -874,6 +980,8 @@ class RadixKV:
             raise ValueError("acquire requires an empty page table")
         count = self._limit(req, limit)
         lease = getattr(req, "_v2_lease", None)
+        if lease is not None and lease.recheck is not None and lease.recheck.active:
+            raise ValueError("Chunk recheck already in progress")
         if lease is None or lease.waiting is None:
             lease = req._v2_lease = _Lease(session=session, waiting=[], lookup_limit=count)
             end = max(count, req.prompt_len // self.block_size)
@@ -1020,6 +1128,9 @@ class RadixKV:
         start = lease.scheduled
         if count <= start:
             return
+        # A real forward breaks the proven contiguous cached prefix. Never
+        # overwrite pages already handed off to D to try to recover it.
+        lease.recheck = None
         self._extend(req, lease, count)
         lease.scheduled = count
 

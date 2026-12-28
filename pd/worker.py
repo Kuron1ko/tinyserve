@@ -252,6 +252,16 @@ class PrefillWorker(Worker):
     def maintenance(self, paused):
         return paused
 
+    def poll_pending_bytes(self):
+        # ACKed prefix pages still needed for the next forward cannot
+        # prevent that forward from making progress.
+        pages = {p for job in self.jobs.values() if not job["cancelled"].is_set()
+                 for chunk in job["unacked"].values() for p in chunk}
+        return len(pages) * self.page_bytes
+
+    def plan_prefill(self):
+        return self.scheduler.schedule(lambda rid, n: self.engine.kv.allocate(self.jobs[rid]["req"], n))
+
     def run(self):
         self.event("ready", transport=self.cfg.transport, geometry=self.geometry)
         running = True
@@ -305,12 +315,7 @@ class PrefillWorker(Worker):
                 if (job["cancelled"].is_set() or job["committed"]) and job["pending_sends"] == 0:
                     self.release(rid)
                     self.state(rid, "done")
-            # Count unique physical pages awaiting handoff ACK, not already-ACKed
-            # prefix pages still needed by later prefill. Otherwise stopping all
-            # forward work could prevent the backpressure queue from ever draining.
-            pending_pages = {p for job in self.jobs.values() if not job["cancelled"].is_set()
-                             for pages in job["unacked"].values() for p in pages}
-            pending_bytes = len(pending_pages) * self.page_bytes
+            pending_bytes = self.poll_pending_bytes()
             paused = self.maintenance(self.pressure.update(pending_bytes))
             self.metrics(short=len(self.scheduler.short), active_long=len(self.scheduler.active),
                          waiting_long=len(self.scheduler.waiting), waiting_admission=len(self.waiting),
@@ -325,7 +330,7 @@ class PrefillWorker(Worker):
                 time.sleep(.001)
                 continue
             self.admit()
-            plan = self.scheduler.schedule(lambda rid, n: self.engine.kv.allocate(self.jobs[rid]["req"], n))
+            plan = self.plan_prefill()
             if not plan:
                 if self.profile:
                     self.profile.mark_idle()

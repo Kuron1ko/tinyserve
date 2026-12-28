@@ -14,18 +14,20 @@ if not __package__:
 
 from bench_agentic import fixed_plan
 from pd.agentic import encode
-from scripts.run_v2_matrix import jobs, read
+from scripts.run_v2_matrix import CHUNK_RECHECK, jobs, read
 
 IO_SWITCHES = ("reuse_evicted_pages", "prefill_history_progress")
 DECODE_SWITCHES = ("decode_tiles", "decode_qkv")
 HISTORY_MASK = "prefill_history_mask"
 HISTORY_PAGES = "history_batch_pages"
 HISTORY_SCATTER = "history_scatter4"
-FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, HISTORY_MASK, "reuse_staged_prefix", HISTORY_PAGES, HISTORY_SCATTER)
+FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, HISTORY_MASK, "reuse_staged_prefix", HISTORY_PAGES,
+                  HISTORY_SCATTER, CHUNK_RECHECK)
 
 
 def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_qkv=False,
-          reuse_staged_prefix=False, history_batch_pages=1, history_scatter4=False, prefill_history_mask=False):
+          reuse_staged_prefix=False, history_batch_pages=1, history_scatter4=False, prefill_history_mask=False,
+          prefill_chunk_recheck=False):
     versions = ["A", "B0", "B", "C", "D"]
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
@@ -45,11 +47,12 @@ def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_
                 or any(k in suite.get("settings", {}) for k in IO_SWITCHES)):
             raise ValueError("Start from a control matrix with both I/O switches disabled")
         matrix = dict(matrix, settings={**settings, io_switch: 1})
-    if reuse_staged_prefix:
-        settings = matrix.get("settings", {})
-        if settings.get("reuse_staged_prefix", 0) or "reuse_staged_prefix" in suite.get("settings", {}):
-            raise ValueError("Start with reuse_staged_prefix disabled and no suite override")
-        matrix = dict(matrix, settings=dict(settings, reuse_staged_prefix=1))
+    for name, enabled in (("reuse_staged_prefix", reuse_staged_prefix), (CHUNK_RECHECK, prefill_chunk_recheck)):
+        if enabled:
+            settings = matrix.get("settings", {})
+            if settings.get(name, 0) or name in suite.get("settings", {}):
+                raise ValueError(f"Start with {name} disabled and no suite override")
+            matrix = dict(matrix, settings={**settings, name: 1})
     if type(history_batch_pages) is not int or history_batch_pages not in (1, 4):
         raise ValueError("Fixed comparisons require history_batch_pages=1 or 4")
     if history_batch_pages == 4:
@@ -99,6 +102,8 @@ def main(argv=None):
     parser.add_argument("--decode-qkv", action="store_true", help="Pack Qwen2 QKV in 2/4-row D graphs")
     parser.add_argument("--prefill-history-mask", action="store_true",
                         help="Skip masks on fully visible tiles with prefill_tiles enabled")
+    parser.add_argument("--prefill-chunk-recheck", action="store_true",
+                        help="Recheck whole chunks on P for B0 through D. A stays a disabled control.")
     parser.add_argument("--history-batch-pages", type=int, choices=(1, 4), default=1,
                         help="Maximum number of D history pages per transfer task")
     parser.add_argument("--history-scatter4", action="store_true",
@@ -110,6 +115,7 @@ def main(argv=None):
     designs = plans(read(args.matrix), args.fixed_arrivals, args.io_switch, decode_tiles=args.decode_tiles,
                     decode_qkv=args.decode_qkv, reuse_staged_prefix=args.reuse_staged_prefix,
                     prefill_history_mask=args.prefill_history_mask,
+                    prefill_chunk_recheck=args.prefill_chunk_recheck,
                     history_batch_pages=args.history_batch_pages, history_scatter4=args.history_scatter4)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}

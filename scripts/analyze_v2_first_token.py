@@ -32,9 +32,12 @@ def split(rows, events):
         kind = e["kind"]
         if kind == "request":
             p["arrival"] = e["time"]
+            p["block_size"] = e.get("block_size")
         elif kind == "cache_lookup" and e["role"] == "P":
             p["lookup"] = e["time"]
             p["p_hits"] = len(e["levels"])
+        elif kind == "prefill_reuse":
+            p["p_hits"] += e["tokens"] // p["block_size"]
         elif kind == "prefill_step":
             p["prefill"] = e["time"]
         elif kind == "reserve_decision":

@@ -206,6 +206,9 @@ def build_parser(description=__doc__):
     parser.add_argument("--prefill-history-progress", type=int, choices=(0, 1),
                         default=defaults.prefill_history_progress,
                         help="Poll an active P history drain during eager prefill (V2 only, default: 0)")
+    parser.add_argument("--prefill-chunk-recheck", type=int, choices=(0, 1),
+                        default=defaults.prefill_chunk_recheck,
+                        help="Recheck full P chunks before forwarding (B0 through D, default: 0)")
     parser.add_argument("--reuse-staged-prefix", type=int, choices=(0, 1),
                         default=defaults.reuse_staged_prefix,
                         help="Reuse a validated D prefix for staged KV (B/C/D, default: 0)")
@@ -220,7 +223,7 @@ def build_parser(description=__doc__):
                             help=tile_help.get(name, "V2 CUDA kernel on P and D, fixed at launch"))
     excluded = {*KERNEL_FLAGS, "model", "devices", "transport", "attention_backend", "prefill_policy", "decode_execution",
                 "overlap_schedule", "history_batch_pages", "input_staging", "cap_headroom", "l2_recency", "l2_lru",
-                "prefill_history_progress", "reuse_staged_prefix"}
+                "prefill_history_progress", "prefill_chunk_recheck", "reuse_staged_prefix"}
     for field in fields(PDConfig):
         if field.name not in excluded:
             value = getattr(defaults, field.name)

@@ -70,14 +70,51 @@ def dispatch(plan, rows, duration):
                 early_requests=early)
 
 
+def verify_rechecks(events, block):
+    """Cross-check late P hits against L2 generations and H2D completions."""
+    host, prefix, destinations, ready = {}, {}, {}, Counter()
+    for e in events:
+        if e.get("role") != "P":
+            continue
+        kind, rid = e["kind"], e.get("rid")
+        if kind == "location" and e["level"] == 2:
+            if e["present"]:
+                host[e["key"]] = e["replica_version"]
+            elif host.pop(e["key"], None) != e["replica_version"]:
+                raise ValueError("Unexpected removal of a P host replica")
+        elif kind == "cache_lookup" and e.get("reason", "demand") == "demand":
+            prefix[rid] = [(key, host.get(key)) for key in e["keys"]][len(e["levels"]):][::-1]
+        elif kind == "cache_ref" and e.get("recheck"):
+            page = e["page"]
+            if not prefix.get(rid) or page in destinations:
+                raise ValueError("Unexpected P recheck page")
+            key, version = prefix[rid].pop()
+            if version is None or host.get(key) != version:
+                raise ValueError("Recheck used a different L2 generation")
+            destinations[page] = rid, key, version
+        elif kind == "cache_move" and e["reason"] == "chunk_recheck":
+            item = destinations.pop(e["page"], None)
+            if (not item or item[1:] != (e["key"], host.get(e["key"]))
+                    or e["direction"] != "L2->L1" or e["bytes"] <= 0):
+                raise ValueError("Invalid P recheck transfer")
+            ready[item[0]] += block
+        elif kind == "prefill_reuse" and ready.pop(rid, None) != e["tokens"]:
+            raise ValueError("P recheck exposed before all transfers completed")
+    if destinations or ready:
+        raise ValueError("Uncommitted P recheck")
+
+
 def worker_stats(events, rows, cfg):
     events = list(events)
+    if cfg.get("prefill_chunk_recheck"):
+        verify_rechecks(events, cfg["block_size"])
     gates = summarize([transitions(events, cfg["pending_kv_bytes"], cfg["resume_kv_bytes"])])
     if gates["admission"]["unfinished"] or gates["forward"]["unfinished"]:
         raise ValueError("Unclosed backpressure interval")
     prompts = {r["request_id"]: r["prompt_tokens"] for r in rows}
     matched, progress, sent = {"P": {}, "D": {}}, {}, {}
     block, computed, decode = cfg["block_size"], 0, Counter()
+    rechecked, recheck_pins = Counter(), Counter()
     for e in events:
         kind, role, rid = e["kind"], e.get("role"), e.get("rid")
         if kind == "request":
@@ -94,6 +131,20 @@ def worker_stats(events, rows, cfg):
             matched[role][rid] = e["matched_tokens"]
             if role == "P":
                 progress[rid] = e["matched_tokens"]
+        elif role == "P" and kind == "cache_ref" and e.get("recheck"):
+            if e["action"] != "hit" or rid not in prompts:
+                raise ValueError("Unexpected P recheck reference")
+            recheck_pins[rid] += block
+        elif role == "P" and kind == "prefill_reuse":
+            n = e["tokens"]
+            if (not cfg.get("prefill_chunk_recheck") or cfg["variant"] == "A"
+                    or rid not in prompts or n <= 0 or n % block
+                    or progress.get(rid) != e["start"] or progress[rid] != matched["P"][rid]
+                    or progress[rid] + n >= prompts[rid] or recheck_pins[rid] != rechecked[rid] + n):
+                raise ValueError("Invalid late P prefix reuse")
+            progress[rid] += n
+            matched["P"][rid] += n
+            rechecked[rid] += n
         elif role == "P" and kind == "prefill_step":
             computed += e["tokens"]
             if rid in prompts:
@@ -105,11 +156,13 @@ def worker_stats(events, rows, cfg):
         elif role == "D" and kind == "decode_step":
             decode[rid] += e["tokens"]
     if (sent != {r["request_id"]: r["client_id"] for r in rows} or progress != prompts
+            or recheck_pins != rechecked
             or matched["D"].keys() != prompts.keys()
             or decode != Counter({r["request_id"]: r["requested_output_tokens"]-1 for r in rows})):
         raise ValueError("Incomplete submission, lookup or forward trace")
     total = sum(prompts.values())
     return dict(prompt_tokens=total, p_hit_rate=sum(matched["P"].values())/total,
+                p_rechecked_tokens=sum(rechecked.values()), p_rechecked_requests=len(rechecked),
                 d_hit_rate=sum(matched["D"].values())/total, p_forward_tokens=computed,
                 d_decode_tokens=sum(decode.values()), p_admission_ms=gates["admission"]["total_ms"],
                 p_forward_pause_ms=gates["forward"]["total_ms"], p_admission_count=gates["admission"]["count"],

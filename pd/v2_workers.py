@@ -49,6 +49,7 @@ class CacheWorker:
             history_batch_pages=c.history_batch_pages if self.rank and c.variant != "A" else 1,
             history_scatter4=bool(self.rank and c.variant != "A" and c.history_scatter4),
             prefill_history_progress=bool(not self.rank and c.variant != "A" and c.prefill_history_progress),
+            prefill_chunk_recheck=bool(not self.rank and c.variant != "A" and c.prefill_chunk_recheck),
             reuse_evicted_pages=bool(self.rank and c.reuse_evicted_pages and c.variant != "A"),
             reuse_lookup_keys=bool(self.rank and c.reuse_staging_refusal))
         if self.kv.prefill_history_progress:
@@ -134,8 +135,10 @@ class V2Prefill(CacheWorker, PrefillWorker):
         self.paused = False
         self._last_pressure = (False, False)
         self.prefetch_due = False
+        self.rechecks = {}
 
     def cancel(self, rid, reason, publish=False):
+        self.rechecks.pop(rid, None)
         if rid in self.pending:
             self.kv.free_request(self.pending.pop(rid))
         if publish and rid.startswith("rebuild:"):
@@ -154,13 +157,52 @@ class V2Prefill(CacheWorker, PrefillWorker):
         super().enqueue_ready(job, ready_event)
         self.prefetch_due = True
 
+    def plan_prefill(self):
+        if not self.kv.prefill_chunk_recheck:
+            return super().plan_prefill()
+        # The scheduler has already charged the previous slices. Do not
+        # schedule their successors while their page tables are incomplete.
+        if self.rechecks:
+            return []
+
+        def allocate(rid, count):
+            req = self.jobs[rid]["req"]
+            start = req.num_computed_tokens
+            if self.kv.try_recheck(req, start, count):
+                self.rechecks[rid] = (start, count, time.monotonic())
+                return True
+            return self.kv.allocate(req, count)
+
+        plan = self.scheduler.schedule(allocate)
+        # Keep the original queue rotation and budget. Unrelated rows in
+        # this same batch can compute while history is being uploaded.
+        return [item for item in plan if item.request_id not in self.rechecks]
+
+    def poll_pending_bytes(self):
+        # Complete DMA once per tick before counting the new unacknowledged pages.
+        self.kv.poll()
+        if self.rechecks:
+            for rid, (start, count, submitted) in list(self.rechecks.items()):
+                job = self.jobs[rid]
+                req = job["req"]
+                if not self.kv.finish_recheck(req):
+                    continue
+                del self.rechecks[rid]
+                req.num_computed_tokens = start + count
+                self.event("prefill_reuse", rid, start=start, tokens=count, submitted_s=submitted)
+                # These pages already have Radix owners. Reuse the normal
+                # transfer/ACK path without publishing another forward.
+                ready = torch.cuda.Event()
+                ready.record()
+                super().enqueue_ready(job, ready)
+        return super().poll_pending_bytes()
+
     def request(self, m):
         if m["rid"] not in self.pending:
             self.pending[m["rid"]] = Request(m["rid"], m["ids"], SamplingParams(**m["params"]))
         return self.pending[m["rid"]]
 
     def maintenance(self, paused):
-        self.kv.poll()
         if self.prefetch_due:
             self.prefetch_due = False
             self.kv.prefetch([self.request(m) for m in islice(self.waiting, self.cfg.prefetch_k)],
