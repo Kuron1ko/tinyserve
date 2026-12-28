@@ -12,6 +12,7 @@ copies, excluding history traffic. cpu_pages counts newly reserved host pages.
 history_batch_pages compares 1 vs 4 with legacy scatter. history_scatter4
 compares legacy vs fused scatter at a fixed four pages per history task.
 For prefill_chunk_recheck, A is an A/A control with the flag off in both arms.
+For p_send_done_queue_size, compare 2 vs 32 P send receipts (no payload).
 """
 import argparse
 from collections import Counter, defaultdict
@@ -27,7 +28,7 @@ from scripts.analyze_v2_prefetch import Prefetch
 from scripts.compare_v2_fixed import CORE, DEFAULT, build as fixed
 from scripts.compare_v2_latency import aggregate
 from scripts.run_v2_matrix import CHUNK_RECHECK, next_attempt, read
-from scripts.v2_fixed_plans import FIXED_SWITCHES, HISTORY_PAGES, HISTORY_SCATTER
+from scripts.v2_fixed_plans import FIXED_SWITCHES, HISTORY_PAGES, HISTORY_SCATTER, SEND_QUEUE
 
 
 STAGING = "reuse_staged_prefix"
@@ -156,8 +157,12 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     pages = cfg.setdefault(HISTORY_PAGES, 1)
     if type(pages) is not int or pages < 1:
         raise ValueError("Invalid history_batch_pages in reset configuration")
+    if switch != SEND_QUEUE:
+        cfg.setdefault(SEND_QUEUE, 2)
+    if type(cfg.get(SEND_QUEUE)) is not int or cfg[SEND_QUEUE] < 1:
+        raise ValueError("Expected an explicit P send queue size in the reset configuration")
     for name in FIXED_SWITCHES:
-        if name == HISTORY_PAGES:
+        if name in (HISTORY_PAGES, SEND_QUEUE):
             continue
         flag = cfg.get(name, 0)
         if type(flag) is not int or flag not in (0, 1):
@@ -169,6 +174,8 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     elision = cfg.get("reuse_evicted_pages", 0)
     flag = cfg.pop(switch, None)
     arms = (1, 4) if switch == HISTORY_PAGES else (0, 1)
+    if switch == SEND_QUEUE:
+        arms = (2, 32)
     if switch == CHUNK_RECHECK and cfg["variant"] == "A":
         arms = (0, 0)
     if type(flag) is not int or flag != arms[enabled]:
@@ -186,6 +193,9 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
 
 
 def build(off, on, source, switch="reuse_evicted_pages"):
+    for root in (*off, *on):
+        if read(root / "matrix.json").get("audit_send_done"):
+            raise ValueError("Diagnostic send queue timings cannot be used for latency comparisons")
     if read(source.with_suffix(".summary.json"))["config"].get("fixed_arrivals"):
         raise ValueError("Expected a closed-loop source")
     left, right = fixed(off, source), fixed(on, source)

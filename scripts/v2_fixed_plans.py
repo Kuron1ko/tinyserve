@@ -21,14 +21,19 @@ DECODE_SWITCHES = ("decode_tiles", "decode_qkv")
 HISTORY_MASK = "prefill_history_mask"
 HISTORY_PAGES = "history_batch_pages"
 HISTORY_SCATTER = "history_scatter4"
+SEND_QUEUE = "p_send_done_queue_size"
 FIXED_SWITCHES = (*IO_SWITCHES, *DECODE_SWITCHES, HISTORY_MASK, "reuse_staged_prefix", HISTORY_PAGES,
-                  HISTORY_SCATTER, CHUNK_RECHECK)
+                  HISTORY_SCATTER, CHUNK_RECHECK, SEND_QUEUE)
 
 
 def plans(matrix, fixed_arrivals, io_switch=None, *, decode_tiles=False, decode_qkv=False,
           reuse_staged_prefix=False, history_batch_pages=1, history_scatter4=False, prefill_history_mask=False,
-          prefill_chunk_recheck=False):
+          prefill_chunk_recheck=False, p_send_done_queue_size=None):
     versions = ["A", "B0", "B", "C", "D"]
+    if p_send_done_queue_size is not None:
+        if type(p_send_done_queue_size) is not int or p_send_done_queue_size not in (2, 32):
+            raise ValueError("Expected 2 or 32 P send receipts for the fixed comparison")
+        matrix = dict(matrix, p_send_done_queue_size=p_send_done_queue_size)
     suites = matrix["suites"]
     if (matrix["url"] != "http://127.0.0.1:21301" or len(suites) != 1
             or suites[0]["name"] != "gpu" or suites[0]["variants"] != versions
@@ -104,6 +109,8 @@ def main(argv=None):
                         help="Skip masks on fully visible tiles with prefill_tiles enabled")
     parser.add_argument("--prefill-chunk-recheck", action="store_true",
                         help="Recheck whole chunks on P for B0 through D. A stays a disabled control.")
+    parser.add_argument("--p-send-done-queue-size", type=int, choices=(2, 32),
+                        help="P completion metadata capacity. Does not resize the D payload queue.")
     parser.add_argument("--history-batch-pages", type=int, choices=(1, 4), default=1,
                         help="Maximum number of D history pages per transfer task")
     parser.add_argument("--history-scatter4", action="store_true",
@@ -116,6 +123,7 @@ def main(argv=None):
                     decode_qkv=args.decode_qkv, reuse_staged_prefix=args.reuse_staged_prefix,
                     prefill_history_mask=args.prefill_history_mask,
                     prefill_chunk_recheck=args.prefill_chunk_recheck,
+                    p_send_done_queue_size=args.p_send_done_queue_size,
                     history_batch_pages=args.history_batch_pages, history_scatter4=args.history_scatter4)
     args.out.mkdir(parents=True, exist_ok=True)
     pending = {}

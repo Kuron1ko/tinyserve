@@ -15,12 +15,17 @@ if not __package__:
 from pd.config import KERNEL_FLAGS
 from scripts.run_v2_matrix import (check_launch_settings, jobs, location, matrix_fused_kernels,
                                    matrix_history_pages, matrix_overlap, matrix_page_copy, matrix_resume_bytes,
-                                   next_attempt, read, run)
+                                   matrix_send_queue, next_attempt, read, run)
 
 
 def decode_mode(config):
     # The runner captures CUDA graphs at startup. /v2/reset only changes policy.
     suites = config.get("suites", [])
+    matrix_send_queue(config)
+    diagnostic = config.get("audit_send_done", False)
+    if (type(diagnostic) is not bool or (diagnostic and (config.get("audit_lru_selection")
+            or any("V1" in s.get("variants", ()) for s in suites)))):
+        raise ValueError("audit_send_done requires a standalone V2 diagnostic run")
     batch = config.get("cache_event_batch", 1)
     if (type(batch) is not int or batch < 1 or "cache_event_batch" in config.get("settings", {})
             or any("cache_event_batch" in s or "cache_event_batch" in s.get("settings", {})
@@ -81,6 +86,8 @@ def server(config, devices, variant, logdir):
     logdir.mkdir(parents=True, exist_ok=False)
     trace = logdir / "events.jsonl"
     entry = "scripts/check_v2_lru.py" if config.get("audit_lru_selection") else "pd_server.py"
+    if config.get("audit_send_done"):
+        entry = "scripts/check_v2_send_done.py"
     cmd = [sys.executable, "-u", entry, "--devices", "0,1", "--host", url.hostname, "--port", str(url.port),
            "--model", config["model"], "--variant", variant, "--transport", "nccl",
            "--attention-backend", config.get("attention_backend", "triton"),
@@ -90,6 +97,8 @@ def server(config, devices, variant, logdir):
            "--trace", str(trace)]
     if "resume_kv_bytes" in config:
         cmd += ["--resume-kv-bytes", str(config["resume_kv_bytes"])]
+    if "p_send_done_queue_size" in config:
+        cmd += ["--p-send-done-queue-size", str(matrix_send_queue(config))]
     if variant != "V1":
         cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
         for name in KERNEL_FLAGS:

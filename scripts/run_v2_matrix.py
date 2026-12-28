@@ -117,6 +117,16 @@ def matrix_resume_bytes(config):
     return value
 
 
+def matrix_send_queue(config):
+    """P send completions carry metadata only. The D payload queue stays fixed."""
+    key = "p_send_done_queue_size"
+    value = config.get(key, PDConfig.p_send_done_queue_size)
+    if (type(value) is not int or value < 1 or key in config.get("settings", {})
+            or any(key in s or key in s.get("settings", {}) for s in config.get("suites", ()))):
+        raise ValueError(f"Set positive integer {key} at matrix top level")
+    return value
+
+
 def matrix_page_copy(config):
     """Keep a single launch path through prewarm, measurement and resume."""
     suites = config.get("suites", ())
@@ -132,6 +142,10 @@ def matrix_page_copy(config):
 
 def check_launch_settings(config, effective, reset=None):
     check_fused_kernels(config, effective)
+    size = matrix_send_queue(config)
+    actual = effective.get("p_send_done_queue_size", None if "p_send_done_queue_size" in config else 2)
+    if type(actual) is not int or actual != size:
+        raise ValueError("Server p_send_done_queue_size differs from matrix")
     # Older servers omit these resettable options. Never accept an enabled
     # state in a control, including A in a recheck-enabled matrix.
     if reset is not None:
@@ -175,6 +189,7 @@ def shared_settings(config, signatures, group):
 def jobs(config):
     matrix_fused_kernels(config)
     matrix_resume_bytes(config)
+    matrix_send_queue(config)
     matrix_page_copy(config)
     seen = set()
     overlap = matrix_overlap(config)

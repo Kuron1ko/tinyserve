@@ -10,6 +10,16 @@ from scripts.v2_plans import optimization_plans, plans as base_plans
 
 
 class FixedPlansTests(unittest.TestCase):
+    def test_p_completion_capacity_is_launch_only(self):
+        default = plans(self.design, self.source)
+        for n in (2, 32):
+            result = plans(self.design, self.source, p_send_done_queue_size=n)
+            for name, matrix in default.items():
+                self.assertEqual(result[name], dict(matrix, p_send_done_queue_size=n))
+        for invalid in (True, 2.0, 0, 1, 33):
+            with self.assertRaises(ValueError):
+                plans(self.design, self.source, p_send_done_queue_size=invalid)
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
