@@ -19,6 +19,11 @@ class FixedPlansTests(unittest.TestCase):
         for invalid in (True, 2.0, 0, 1, 33):
             with self.assertRaises(ValueError):
                 plans(self.design, self.source, p_send_done_queue_size=invalid)
+        with self.assertRaises(ValueError):
+            plans(self.design, self.source, p_send_done_batch=32)
+        result = plans(self.design, self.source, p_send_done_queue_size=32, p_send_done_batch=32)
+        for name, matrix in default.items():
+            self.assertEqual(result[name], dict(matrix, p_send_done_queue_size=32, p_send_done_batch=32))
 
     def setUp(self):
         temp = TemporaryDirectory()

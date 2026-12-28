@@ -13,6 +13,7 @@ history_batch_pages compares 1 vs 4 with legacy scatter. history_scatter4
 compares legacy vs fused scatter at a fixed four pages per history task.
 For prefill_chunk_recheck, A is an A/A control with the flag off in both arms.
 For p_send_done_queue_size, compare 2 vs 32 P send receipts (no payload).
+For p_send_done_batch, poll at most 2 vs 32 receipts with 32 slots.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -28,7 +29,7 @@ from scripts.analyze_v2_prefetch import Prefetch
 from scripts.compare_v2_fixed import CORE, DEFAULT, build as fixed
 from scripts.compare_v2_latency import aggregate
 from scripts.run_v2_matrix import CHUNK_RECHECK, next_attempt, read
-from scripts.v2_fixed_plans import FIXED_SWITCHES, HISTORY_PAGES, HISTORY_SCATTER, SEND_QUEUE
+from scripts.v2_fixed_plans import FIXED_SWITCHES, HISTORY_PAGES, HISTORY_SCATTER, SEND_BATCH, SEND_QUEUE
 
 
 STAGING = "reuse_staged_prefix"
@@ -161,8 +162,12 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
         cfg.setdefault(SEND_QUEUE, 2)
     if type(cfg.get(SEND_QUEUE)) is not int or cfg[SEND_QUEUE] < 1:
         raise ValueError("Expected an explicit P send queue size in the reset configuration")
+    batch = cfg.setdefault(SEND_BATCH, 2)
+    if (type(batch) is not int or batch not in (2, 32) or batch == 32 and cfg[SEND_QUEUE] < 32
+            or switch == SEND_BATCH and cfg[SEND_QUEUE] != 32):
+        raise ValueError("Unexpected P send receipt capacity or poll limit")
     for name in FIXED_SWITCHES:
-        if name in (HISTORY_PAGES, SEND_QUEUE):
+        if name in (HISTORY_PAGES, SEND_QUEUE, SEND_BATCH):
             continue
         flag = cfg.get(name, 0)
         if type(flag) is not int or flag not in (0, 1):
@@ -174,7 +179,7 @@ def inspect(folder, enabled, previous_end, switch="reuse_evicted_pages"):
     elision = cfg.get("reuse_evicted_pages", 0)
     flag = cfg.pop(switch, None)
     arms = (1, 4) if switch == HISTORY_PAGES else (0, 1)
-    if switch == SEND_QUEUE:
+    if switch in (SEND_QUEUE, SEND_BATCH):
         arms = (2, 32)
     if switch == CHUNK_RECHECK and cfg["variant"] == "A":
         arms = (0, 0)

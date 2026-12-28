@@ -38,7 +38,8 @@ class PDConfig:
     profile_trace_role: str = "D"
     reserve_timing: str = "after_first_prefill"
     long_compute_chunk_tokens: int = 0  # 0 inherits prefill_chunk_tokens
-    p_send_done_queue_size: int = 2
+    p_send_done_queue_size: int = 2   # P receipts only, never D payloads
+    p_send_done_batch: int = 2        # nonblocking receipt limit per P iteration
     prefill_policy: str = "mixed"
     kv_page_copy: str = "layer"
     prefill_cost_model: str = ""
@@ -89,6 +90,12 @@ class PDConfig:
     def __post_init__(self):
         if self.variant not in ("V1", "A", "B0", "B", "C1", "C", "D"):
             raise ValueError("Unknown V2 experiment variant")
+        if type(self.p_send_done_queue_size) is not int or self.p_send_done_queue_size < 1:
+            raise ValueError("p_send_done_queue_size must be a positive integer")
+        if (type(self.p_send_done_batch) is not int or self.p_send_done_batch not in (2, 32)
+                or (self.p_send_done_batch != 2 and
+                    (self.variant == "V1" or self.p_send_done_queue_size < self.p_send_done_batch))):
+            raise ValueError("p_send_done_batch=32 requires V2 and at least 32 P receipt slots, default is 2")
         if type(self.cache_event_batch) is not int or self.cache_event_batch < 1:
             raise ValueError("cache_event_batch must be a positive integer")
         if self.variant == "V1" and self.cache_event_batch != 1:
@@ -208,7 +215,7 @@ class PDConfig:
             raise ValueError("prefill_chunk_tokens cannot exceed max_batched_tokens")
         if not 0 <= self.long_compute_chunk_tokens <= self.max_batched_tokens or self.long_compute_chunk_tokens % self.block_size:
             raise ValueError("long_compute_chunk_tokens must be 0 or a whole-page size within max_batched_tokens")
-        if min(self.max_num_seqs, self.long_active_limit, self.max_queued_requests, self.p_send_done_queue_size) < 1:
+        if min(self.max_num_seqs, self.long_active_limit, self.max_queued_requests) < 1:
             raise ValueError("Queue/sequence limits must be positive")
         if self.max_model_len < self.block_size or min(self.headroom_tokens, self.efloor_blocks) < 0:
             raise ValueError("Invalid context or reservation limits")

@@ -99,6 +99,8 @@ def server(config, devices, variant, logdir):
         cmd += ["--resume-kv-bytes", str(config["resume_kv_bytes"])]
     if "p_send_done_queue_size" in config:
         cmd += ["--p-send-done-queue-size", str(matrix_send_queue(config))]
+    if "p_send_done_batch" in config:
+        cmd += ["--p-send-done-batch", str(config["p_send_done_batch"])]
     if variant != "V1":
         cmd += ["--experiment-reset", "1", "--cache-event-batch", str(config.get("cache_event_batch", 1))]
         for name in KERNEL_FLAGS:

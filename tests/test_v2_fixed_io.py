@@ -25,13 +25,17 @@ def matrix(root, card, plan, enabled, switch="reuse_evicted_pages"):
             kernels["history_scatter4"] = 1
     if switch == "p_send_done_queue_size":
         kernels[switch] = 32 if enabled else 2
+    if switch == "p_send_done_batch":
+        kernels["p_send_done_queue_size"] = 32
+        if enabled:  # Older control archives omit the limit, which was always two.
+            kernels[switch] = 32
     config.update(kernels)
     (root / "matrix.json").write_bytes(encode(config))
     for i, job in enumerate(jobs(config)):
         folder = location(root, job) / "attempt_001"
         reset = read(folder / "reset.json")
         reset["config"].update(job["reset"], **kernels)
-        if switch not in ("history_batch_pages", "history_scatter4", "p_send_done_queue_size"):
+        if switch not in ("history_batch_pages", "history_scatter4", "p_send_done_queue_size", "p_send_done_batch"):
             reset["config"][switch] = enabled
         (folder / "reset.json").write_bytes(encode(reset))
         events = list(map(json.loads, (folder / "events.jsonl").read_bytes().splitlines()))
@@ -75,6 +79,9 @@ def matrix(root, card, plan, enabled, switch="reuse_evicted_pages"):
 class FixedReuseTests(unittest.TestCase):
     def test_p_send_done_queue_pair(self):
         self.paired_report("p_send_done_queue_size")
+
+    def test_p_send_done_batch_pair(self):
+        self.paired_report("p_send_done_batch")
 
     def test_staged_padding_full_hit_and_invalid_transfers(self):
         def rows(rid, prompt, layer, restored=0, reuse=0):

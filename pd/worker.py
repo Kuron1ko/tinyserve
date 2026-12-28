@@ -299,7 +299,10 @@ class PrefillWorker(Worker):
                     job["committed"] = True
                 elif m["kind"] == "failed":
                     self.cancel(m["rid"], m["error"])
-            for m in drain(self.completed, limit=2):
+            # Each notification follows the transport stream fence. Consume
+            # only ready metadata; never wait here for another send or treat
+            # local send completion as a remote chunk/commit acknowledgement.
+            for m in drain(self.completed, limit=self.cfg.p_send_done_batch):
                 if m["kind"] == "transport_error":
                     raise RuntimeError(m["error"])
                 job = self.jobs.get(m["rid"])

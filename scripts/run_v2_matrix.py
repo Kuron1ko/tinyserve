@@ -121,9 +121,17 @@ def matrix_send_queue(config):
     """P send completions carry metadata only. The D payload queue stays fixed."""
     key = "p_send_done_queue_size"
     value = config.get(key, PDConfig.p_send_done_queue_size)
-    if (type(value) is not int or value < 1 or key in config.get("settings", {})
-            or any(key in s or key in s.get("settings", {}) for s in config.get("suites", ()))):
+    suites = config.get("suites", ())
+    for field in (key, "p_send_done_batch"):
+        if (field in config.get("settings", {}) or
+                any(field in s or field in s.get("settings", {}) for s in suites)):
+            raise ValueError(f"Set {field} at matrix top level")
+    if type(value) is not int or value < 1:
         raise ValueError(f"Set positive integer {key} at matrix top level")
+    batch = config.get("p_send_done_batch", 2)
+    if (type(batch) is not int or batch not in (2, 32) or batch == 32 and
+            (value < batch or any("V1" in s.get("variants", ()) for s in suites))):
+        raise ValueError("Expected p_send_done_batch=2, or 32 for a V2 queue with at least 32 slots")
     return value
 
 
@@ -146,6 +154,9 @@ def check_launch_settings(config, effective, reset=None):
     actual = effective.get("p_send_done_queue_size", None if "p_send_done_queue_size" in config else 2)
     if type(actual) is not int or actual != size:
         raise ValueError("Server p_send_done_queue_size differs from matrix")
+    batch = effective.get("p_send_done_batch", None if "p_send_done_batch" in config else 2)
+    if type(batch) is not int or batch != config.get("p_send_done_batch", 2):
+        raise ValueError("Server p_send_done_batch differs from matrix")
     # Older servers omit these resettable options. Never accept an enabled
     # state in a control, including A in a recheck-enabled matrix.
     if reset is not None:
