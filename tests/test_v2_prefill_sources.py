@@ -1,6 +1,11 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from scripts.refine_v2_prefill_sources import PAGE, direct_owners, producers
+from scripts.check_v2_fixed_outputs import MODE
+from scripts.refine_v2_prefill_sources import PAGE, direct_owners, producers, resolve
 
 
 def req(rid, action, page=7, generation=1):
@@ -13,6 +18,31 @@ def grant(rid, n=0):
 
 
 class OriginTests(unittest.TestCase):
+    @patch("scripts.refine_v2_prefill_sources.refine", side_effect=lambda p, c: dict(c, refined=True))
+    def test_two_unresolved_arms_do_not_overwrite_one_another(self, mock_refine):
+        with TemporaryDirectory() as temp:
+            roots, cases = {}, {}
+            for side in ("off", "on"):
+                roots[side] = [Path(temp)/side]
+                folder = roots[side][0]/"fixed09/s0/C/attempt_001"
+                folder.mkdir(parents=True)
+                cfg = dict(variant="C", p_send_done_queue_size=32)
+                if side == "on":
+                    cfg.update(p_send_done_batch=32)
+                (folder/"reset.json").write_text(json.dumps(dict(config=cfg)))
+                cases["fixed09/C/0/"+side] = dict(turns=[dict(digest="x")], decode=[], expected_sha256=side)
+            common = dict(mode=MODE, plan_sha256="plan", switch="p_send_done_batch")
+            plan = dict(common, cases=cases)
+            report = dict(common, shapes=2, reproduced=0, unreproduced=list(cases))
+            result = resolve(plan, report, roots)
+            self.assertEqual(mock_refine.call_count, 2)
+            self.assertTrue(all(c["refined"] for c in result["cases"].values()))
+            self.assertFalse(any("refined" in c for c in cases.values()))
+            with self.assertRaisesRegex(ValueError, "arm"):
+                resolve(plan, report, dict(off=roots["on"], on=roots["off"]))
+            with self.assertRaisesRegex(ValueError, "matching"):
+                resolve(plan, dict(report, reproduced=1), roots)
+
     def test_failed_attempt_and_reused_physical_page(self):
         events = [req("a", "allocate"), grant("a"), req("r", "hit"), req("r", "release"),
                   req("a", "release"), req("b", "allocate", generation=2), grant("b"),

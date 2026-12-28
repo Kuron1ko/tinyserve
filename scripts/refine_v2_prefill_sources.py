@@ -1,4 +1,4 @@
-"""Replay unresolved off-side cases using actual P writers across sessions.
+"""Replay unresolved fixed-arrival cases using actual P writers across sessions.
 
 Only accept complete, uninterrupted P traces without chunk rechecks. For
 direct D hits track the references retained at reservation, including any
@@ -19,6 +19,7 @@ from scripts.analyze_v2 import read_rows
 from scripts.check_v2_fixed_outputs import check_plan
 from scripts.check_v2_recheck_origins import extract
 from scripts.check_v2_trace_rows import PAGE
+from scripts.v2_fixed_plans import HISTORY_MASK, SEND_BATCH, SEND_QUEUE
 
 
 def direct_owners(events, target, count):
@@ -135,30 +136,47 @@ def refine(folder, case):
     return dict(case, turns=turns, decode_sources=decode)
 
 
+def resolve(plan, report, roots):
+    check_plan(plan)
+    switch = plan["switch"]
+    names = report["unreproduced"]
+    if (switch not in (HISTORY_MASK, SEND_QUEUE, SEND_BATCH) or switch != report["switch"]
+            or plan["plan_sha256"] != report["plan_sha256"] or plan["mode"] != report["mode"]
+            or not names or len(names) != len(set(names)) or not set(names) <= plan["cases"].keys()
+            or report["shapes"] != len(plan["cases"]) or report["reproduced"]+len(names) != report["shapes"]):
+        raise ValueError("Expected a matching verification with unresolved cases")
+    selected = {}
+    for name in names:
+        trial, version, _, side = name.split("/")
+        if not roots.get(side) or trial not in {f"fixed{i:02}" for i in range(1, 11)} or version not in (
+                "A", "B0", "B", "C", "D"):
+            raise ValueError(f"Expected fixed trials and --{side} roots")
+        folder, = [p for root in roots[side] if (p := root/trial/"s0"/version/"attempt_001").is_dir()]
+        cfg = json.loads((folder/"reset.json").read_bytes())["config"]
+        expected = (32 if switch == SEND_BATCH or side == "on" else 2,
+                    32 if switch == SEND_BATCH and side == "on" else 2)
+        if (cfg["variant"] != version or cfg.get(HISTORY_MASK) or cfg.get("prefill_chunk_recheck")
+                or (switch == HISTORY_MASK and side != "off")
+                or (switch != HISTORY_MASK and (cfg.get(SEND_QUEUE), cfg.get(SEND_BATCH, 2)) != expected)):
+            raise ValueError(f"Unexpected replay arm for {name}")
+        peer = name.rsplit("/", 1)[0] + ("/on" if side == "off" else "/off")
+        selected.setdefault(peer, plan["cases"][peer])
+        selected[name] = refine(folder, plan["cases"][name])
+    refined = dict(plan, cases=selected)
+    check_plan(refined)
+    return refined
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--off", type=Path, required=True, nargs=2)
+    for arm in ("off", "on"):
+        cli.add_argument("--"+arm, type=Path, nargs=2)
     for name in ("plan", "verification", "output"):
         cli.add_argument("--"+name, type=Path, required=True)
     args = cli.parse_args()
     plan = json.loads(args.plan.read_bytes())
     report = json.loads(args.verification.read_bytes())
-    check_plan(plan)
-    if (plan["switch"] != "prefill_history_mask" or plan["switch"] != report["switch"]
-            or plan["plan_sha256"] != report["plan_sha256"] or not report["unreproduced"]):
-        cli.error("Expected a matching mask verification with unresolved cases")
-    selected = {}
-    for name in report["unreproduced"]:
-        trial, version, _, side = name.split("/")
-        if side != "off" or trial not in {f"fixed{i:02}" for i in range(1, 11)} or version not in (
-                "A", "B0", "B", "C", "D"):
-            cli.error("Expected fixed off-side trials")
-        folder, = [p for root in args.off if (p := root/trial/"s0"/version/"attempt_001").is_dir()]
-        peer = name.rsplit("/", 1)[0] + "/on"
-        selected[peer] = plan["cases"][peer]
-        selected[name] = refine(folder, plan["cases"][name])
-    refined = dict(plan, cases=selected)
-    check_plan(refined)
+    refined = resolve(plan, report, dict(off=args.off, on=args.on))
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(refined, f, allow_nan=False)
 
